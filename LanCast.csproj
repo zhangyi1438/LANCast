@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>LanCast</RootNamespace>
+    <AssemblyName>LanCast</AssemblyName>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <Prefer32Bit>false</Prefer32Bit>
+    <OutputPath>dist\</OutputPath>
+    <IntermediateOutputPath>obj\</IntermediateOutputPath>
+    <Optimize>true</Optimize>
+    <DefineConstants>TRACE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="src\Program.cs" />
+    <Compile Include="src\Models\ProtocolModels.cs" />
+    <Compile Include="src\Native\Win32Native.cs" />
+    <Compile Include="src\Native\WasapiNative.cs" />
+    <Compile Include="src\Core\ScreenCaptureService.cs" />
+    <Compile Include="src\Core\InputInjector.cs" />
+    <Compile Include="src\Core\AudioLoopbackService.cs" />
+    <Compile Include="src\Core\AudioPlaybackService.cs" />
+    <Compile Include="src\Core\ClipboardService.cs" />
+    <Compile Include="src\Core\FileTransferService.cs" />
+    <Compile Include="src\Core\LanDiscoveryService.cs" />
+    <Compile Include="src\Network\WebSocketProtocol.cs" />
+    <Compile Include="src\Network\LanCastServer.cs" />
+    <Compile Include="src\Network\LanCastClient.cs" />
+    <Compile Include="src\Web\WebClientAssets.cs" />
+    <Compile Include="src\UI\Theme.cs" />
+    <Compile Include="src\UI\ApprovalDialog.cs" />
+    <Compile Include="src\UI\FileTransferDialog.cs" />
+    <Compile Include="src\UI\RemoteViewerForm.cs" />
+    <Compile Include="src\UI\MainForm.cs" />
+  </ItemGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>
