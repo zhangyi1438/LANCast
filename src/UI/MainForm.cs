@@ -40,6 +40,9 @@ namespace LanCast.UI
         private readonly ComboBox _cbDefaultQuality;
         private readonly ComboBox _cbDefaultFps;
         private readonly TextBox _txtShareUrl;
+        private readonly ComboBox _cbLanIp;
+        private readonly CheckBox _chkQrWithPin;
+        private readonly PictureBox _picQrCode;
         private readonly TextBox _txtSharedFolder;
         private readonly ListView _lvClients;
         private readonly TextBox _txtLog;
@@ -117,40 +120,55 @@ namespace LanCast.UI
             _hostPanel.BringToFront();
 
             // Build Host Panel Content
-            Panel topCard = CreateCard(16, 14, 926, 92);
+            Panel topCard = CreateCard(16, 14, 926, 114);
             topCard.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _hostPanel.Controls.Add(topCard);
 
-            _btnToggleHost = Theme.CreateButton("启动投屏与远程服务", Theme.Green, 190, 44);
-            _btnToggleHost.Location = new Point(16, 24);
+            _btnToggleHost = Theme.CreateButton("启动投屏与远程服务", Theme.Green, 184, 44);
+            _btnToggleHost.Location = new Point(14, 16);
             _btnToggleHost.Click += delegate { ToggleHostServer(); };
             topCard.Controls.Add(_btnToggleHost);
 
             _lblHostStatus = Theme.CreateLabel("状态: 未启动", Theme.TextMuted, Theme.FontBold);
-            _lblHostStatus.Location = new Point(222, 16);
+            _lblHostStatus.Location = new Point(14, 72);
             topCard.Controls.Add(_lblHostStatus);
 
-            Label lblUrlCap = Theme.CreateLabel("浏览器访问地址:", Theme.TextMuted, Theme.FontNormal);
-            lblUrlCap.Location = new Point(222, 49);
+            Label lblNicCap = Theme.CreateLabel("局域网网卡 IP:", Theme.TextMuted, Theme.FontNormal);
+            lblNicCap.Location = new Point(214, 18);
+            topCard.Controls.Add(lblNicCap);
+
+            _cbLanIp = Theme.CreateComboBox(160);
+            _cbLanIp.Location = new Point(316, 15);
+            PopulateLanIps();
+            _cbLanIp.SelectedIndexChanged += delegate { UpdateShareUrlPreview(); };
+            topCard.Controls.Add(_cbLanIp);
+
+            _chkQrWithPin = Theme.CreateCheckBox("手机扫码自动带密码（免手输）", true);
+            _chkQrWithPin.Location = new Point(490, 17);
+            _chkQrWithPin.CheckedChanged += delegate { UpdateShareUrlPreview(); };
+            topCard.Controls.Add(_chkQrWithPin);
+
+            Label lblUrlCap = Theme.CreateLabel("手机/浏览器地址:", Theme.TextMuted, Theme.FontNormal);
+            lblUrlCap.Location = new Point(214, 52);
             topCard.Controls.Add(lblUrlCap);
 
-            _txtShareUrl = Theme.CreateTextBox(BuildShareUrl(), 360);
+            _txtShareUrl = Theme.CreateTextBox("", 286);
             _txtShareUrl.ReadOnly = true;
             _txtShareUrl.Font = Theme.FontMono;
-            _txtShareUrl.Location = new Point(332, 46);
+            _txtShareUrl.Location = new Point(328, 49);
             topCard.Controls.Add(_txtShareUrl);
 
-            Button btnCopyUrl = Theme.CreateButton("复制地址", Theme.Accent, 86, 28);
-            btnCopyUrl.Location = new Point(702, 44);
+            Button btnCopyUrl = Theme.CreateButton("复制地址", Theme.Accent, 82, 26);
+            btnCopyUrl.Location = new Point(622, 48);
             btnCopyUrl.Click += delegate
             {
-                try { Clipboard.SetText(_txtShareUrl.Text); AppendLog("已复制浏览器访问地址: " + _txtShareUrl.Text); }
+                try { Clipboard.SetText(_txtShareUrl.Text); AppendLog("已复制访问地址: " + _txtShareUrl.Text); }
                 catch { }
             };
             topCard.Controls.Add(btnCopyUrl);
 
-            Button btnOpenWeb = Theme.CreateButton("本机浏览器测试", Theme.PanelAlt, 120, 28);
-            btnOpenWeb.Location = new Point(796, 44);
+            Button btnOpenWeb = Theme.CreateButton("本机浏览器测试", Theme.PanelAlt, 114, 26);
+            btnOpenWeb.Location = new Point(710, 48);
             btnOpenWeb.Click += delegate
             {
                 if (!_server.IsRunning)
@@ -162,8 +180,22 @@ namespace LanCast.UI
             };
             topCard.Controls.Add(btnOpenWeb);
 
+            Label lblQrHint = Theme.CreateLabel("右侧二维码可用手机相机/微信直接扫码连接（点击二维码可放大）", Theme.TextMuted, Theme.FontNormal);
+            lblQrHint.Location = new Point(214, 84);
+            topCard.Controls.Add(lblQrHint);
+
+            _picQrCode = new PictureBox();
+            _picQrCode.Size = new Size(96, 96);
+            _picQrCode.Location = new Point(822, 9);
+            _picQrCode.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _picQrCode.SizeMode = PictureBoxSizeMode.Zoom;
+            _picQrCode.BackColor = Color.White;
+            _picQrCode.Cursor = Cursors.Hand;
+            _picQrCode.Click += delegate { ShowLargeQrDialog(); };
+            topCard.Controls.Add(_picQrCode);
+
             // Settings Card (Left) + Features Card (Right)
-            Panel secCard = CreateCard(16, 118, 456, 210);
+            Panel secCard = CreateCard(16, 138, 456, 200);
             _hostPanel.Controls.Add(secCard);
 
             Label secTitle = Theme.CreateLabel("安全与网络设置", Color.FromArgb(147, 197, 253), Theme.FontBold);
@@ -210,7 +242,7 @@ namespace LanCast.UI
             secCard.Controls.Add(_chkShowCursor);
 
             // Right Card: Audio, Clipboard, File Transfer & Video Defaults
-            Panel featCard = CreateCard(486, 118, 456, 210);
+            Panel featCard = CreateCard(486, 138, 456, 200);
             featCard.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _hostPanel.Controls.Add(featCard);
 
@@ -291,7 +323,7 @@ namespace LanCast.UI
             featCard.Controls.Add(btnOpenDir);
 
             // Connected Clients Card
-            Panel clientsCard = CreateCard(16, 340, 926, 138);
+            Panel clientsCard = CreateCard(16, 350, 926, 132);
             clientsCard.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _hostPanel.Controls.Add(clientsCard);
 
@@ -435,6 +467,7 @@ namespace LanCast.UI
             _discovery.StartListener();
             _discovery.SendDiscoveryProbe();
 
+            UpdateShareUrlPreview();
             AppendLog("LanCast 已就绪。本机局域网 IP: " + string.Join(", ", LanDiscoveryService.GetLocalLanIPv4Addresses().ToArray()));
 
             FormClosing += OnMainFormClosing;
@@ -472,23 +505,99 @@ namespace LanCast.UI
             if (_cbDefaultMonitor.Items.Count > 0) _cbDefaultMonitor.SelectedIndex = 0;
         }
 
-        private string BuildShareUrl()
+        private void PopulateLanIps()
         {
+            _cbLanIp.Items.Clear();
             List<string> ips = LanDiscoveryService.GetLocalLanIPv4Addresses();
+            for (int i = 0; i < ips.Count; i++)
+            {
+                _cbLanIp.Items.Add(ips[i]);
+            }
+            if (_cbLanIp.Items.Count > 0) _cbLanIp.SelectedIndex = 0;
+        }
+
+        private string GetSelectedLanIp()
+        {
+            if (_cbLanIp != null && _cbLanIp.SelectedItem != null)
+            {
+                return _cbLanIp.SelectedItem.ToString();
+            }
+            List<string> ips = LanDiscoveryService.GetLocalLanIPv4Addresses();
+            return ips[0];
+        }
+
+        private string BuildShareUrl(bool includePin)
+        {
+            string ip = GetSelectedLanIp();
             int port = _config.Port;
             int parsed;
             if (_txtPort != null && int.TryParse(_txtPort.Text.Trim(), out parsed) && parsed > 0 && parsed <= 65535)
             {
                 port = parsed;
             }
-            return string.Format("http://{0}:{1}/", ips[0], port);
+            string baseUrl = string.Format("http://{0}:{1}/", ip, port);
+            if (includePin && _chkRequirePwd != null && _chkRequirePwd.Checked && _txtPassword != null && !string.IsNullOrEmpty(_txtPassword.Text))
+            {
+                return baseUrl + "?pin=" + Uri.EscapeDataString(_txtPassword.Text);
+            }
+            return baseUrl;
         }
 
         private void UpdateShareUrlPreview()
         {
             if (_txtShareUrl != null)
             {
-                _txtShareUrl.Text = BuildShareUrl();
+                _txtShareUrl.Text = BuildShareUrl(false);
+            }
+            if (_picQrCode != null)
+            {
+                try
+                {
+                    bool withPin = (_chkQrWithPin != null && _chkQrWithPin.Checked);
+                    string qrUrl = BuildShareUrl(withPin);
+                    Image old = _picQrCode.Image;
+                    _picQrCode.Image = QrCodeGenerator.RenderBitmap(qrUrl, 192);
+                    if (old != null) old.Dispose();
+                }
+                catch { }
+            }
+        }
+
+        private void ShowLargeQrDialog()
+        {
+            bool withPin = (_chkQrWithPin != null && _chkQrWithPin.Checked);
+            string qrUrl = BuildShareUrl(withPin);
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "手机扫码连接 LanCast";
+                dlg.Size = new Size(380, 460);
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.BackColor = Theme.BgDark;
+                dlg.ForeColor = Theme.TextPrimary;
+                dlg.Font = Theme.FontNormal;
+                dlg.Icon = Icon;
+
+                PictureBox pb = new PictureBox();
+                pb.Size = new Size(300, 300);
+                pb.Location = new Point(32, 20);
+                pb.SizeMode = PictureBoxSizeMode.Zoom;
+                pb.BackColor = Color.White;
+                pb.Image = QrCodeGenerator.RenderBitmap(qrUrl, 300);
+                dlg.Controls.Add(pb);
+
+                Label lbl = Theme.CreateLabel(
+                    string.Format("请确保手机与电脑在同一局域网(Wi-Fi)\r\n访问地址: {0}\r\n{1}",
+                        BuildShareUrl(false),
+                        withPin ? "已包含访问密码，扫码后自动连接" : "扫码后请输入访问密码连接"),
+                    Theme.TextMuted, Theme.FontNormal);
+                lbl.Location = new Point(26, 336);
+                dlg.Controls.Add(lbl);
+
+                dlg.FormClosed += delegate { if (pb.Image != null) pb.Image.Dispose(); };
+                dlg.ShowDialog(this);
             }
         }
 
@@ -576,7 +685,8 @@ namespace LanCast.UI
                     ClientSessionInfo c = clients[i];
                     ListViewItem item = new ListViewItem(c.ClientName);
                     item.SubItems.Add(c.RemoteIp);
-                    item.SubItems.Add(c.ClientType == "desktop" ? "Windows 桌面端" : "Web 浏览器");
+                    string typeLabel = c.ClientType == "desktop" ? "Windows 桌面端" : (c.ClientType == "mobile" ? "手机触控端" : "Web 浏览器");
+                    item.SubItems.Add(typeLabel);
                     item.SubItems.Add(c.CanControl ? "完全控制" : "仅观看");
                     item.SubItems.Add(c.ConnectedAt.ToString("HH:mm:ss"));
                     item.Tag = c;

@@ -101,7 +101,7 @@ namespace LanCast.Core
 
         public static List<string> GetLocalLanIPv4Addresses()
         {
-            List<string> ips = new List<string>();
+            List<KeyValuePair<int, string>> scored = new List<KeyValuePair<int, string>>();
             try
             {
                 NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
@@ -112,21 +112,56 @@ namespace LanCast.Core
                     if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
                     if (nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
 
+                    string desc = ((nic.Name ?? "") + " " + (nic.Description ?? "")).ToLowerInvariant();
+                    bool looksVirtual = desc.Contains("vethernet") || desc.Contains("wsl") ||
+                                        desc.Contains("hyper-v") || desc.Contains("vmware") ||
+                                        desc.Contains("virtualbox") || desc.Contains("docker") ||
+                                        desc.Contains("tailscale") || desc.Contains("zerotier") ||
+                                        desc.Contains("tap-") || desc.Contains("vpn");
+
                     IPInterfaceProperties props = nic.GetIPProperties();
+                    bool hasGateway = props.GatewayAddresses != null && props.GatewayAddresses.Count > 0;
+
                     foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
                     {
                         if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
                         {
                             string ip = ua.Address.ToString();
-                            if (!ip.StartsWith("169.254.") && !ips.Contains(ip))
+                            if (ip.StartsWith("169.254.")) continue;
+
+                            int score = 0;
+                            if (hasGateway) score += 100;
+                            if (!looksVirtual) score += 50;
+                            if (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) score += 25;
+                            else if (nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet) score += 20;
+                            if (ip.StartsWith("192.168.")) score += 15;
+                            else if (ip.StartsWith("10.")) score += 10;
+
+                            bool exists = false;
+                            for (int k = 0; k < scored.Count; k++)
                             {
-                                ips.Add(ip);
+                                if (scored[k].Value == ip) { exists = true; break; }
+                            }
+                            if (!exists)
+                            {
+                                scored.Add(new KeyValuePair<int, string>(score, ip));
                             }
                         }
                     }
                 }
             }
             catch { }
+
+            scored.Sort(delegate(KeyValuePair<int, string> a, KeyValuePair<int, string> b)
+            {
+                return b.Key.CompareTo(a.Key);
+            });
+
+            List<string> ips = new List<string>();
+            for (int i = 0; i < scored.Count; i++)
+            {
+                ips.Add(scored[i].Value);
+            }
             if (ips.Count == 0)
             {
                 ips.Add("127.0.0.1");

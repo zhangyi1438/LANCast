@@ -106,10 +106,28 @@ try {
     Write-Host ("    采集引擎: {0} | 1080p(100%): {1:F1}ms ({2:N0}B) | 75%: {3:F1}ms ({4:N0}B) | 50%: {5:F1}ms ({6:N0}B)" -f $cap.ActiveBackend, $avg100, $f100.JpegLength, $avg75, $f75.JpegLength, $avg50, $f50.JpegLength) -ForegroundColor Green
     $cap.Dispose()
 
-    # 1. Verify Web UI HTML & /api/info
-    Write-Host "[2/6] 验证内置网页端与 /api/info..." -ForegroundColor Cyan
+    # 1. Verify Web UI HTML (including Mobile/PWA), /manifest.json, /icon.svg, QR Code & /api/info
+    Write-Host "[2/6] 验证网页/手机端、PWA 清单、二维码生成与 /api/info..." -ForegroundColor Cyan
     $html = (Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing).Content
-    if ($html -notmatch 'LanCast') { throw "首页 HTML 内容异常" }
+    if ($html -notmatch 'LanCast' -or $html -notmatch 'mobileFab' -or $html -notmatch 'mobileKeyBar') {
+        throw "网页/手机端 HTML 内容异常"
+    }
+    $manifestResp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/manifest.json" -UseBasicParsing
+    $manifestStr = if ($manifestResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($manifestResp.Content) } else { [string]$manifestResp.Content }
+    $manifest = $manifestStr | ConvertFrom-Json
+    if ($manifest.display -ne 'standalone') { throw "PWA manifest.json 异常" }
+    $svgResp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/icon.svg" -UseBasicParsing
+    $svg = if ($svgResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($svgResp.Content) } else { [string]$svgResp.Content }
+    if ($svg -notmatch '<svg') { throw "icon.svg 异常" }
+
+    $qrMatrix = [LanCast.Core.QrCodeGenerator]::Encode("http://192.168.1.88:19527/?pin=888888")
+    $qrN = $qrMatrix.GetLength(0)
+    if ($qrN -lt 25 -or (-not $qrMatrix[0,0]) -or (-not $qrMatrix[3,3])) { throw "二维码矩阵校验失败" }
+    $qrBmp = [LanCast.Core.QrCodeGenerator]::RenderBitmap("http://192.168.1.88:19527/?pin=888888", 200)
+    $qrW = $qrBmp.Width
+    $qrBmp.Dispose()
+    $lanIps = [LanCast.Core.LanDiscoveryService]::GetLocalLanIPv4Addresses()
+    Write-Host ("    手机端/PWA 就绪 | 二维码矩阵 {0}x{0} ({1}px) | 优先网卡 IP: {2}" -f $qrN, $qrW, ($lanIps -join ', ')) -ForegroundColor Green
 
     $infoJson = (Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/info" -UseBasicParsing).Content
     $info = $infoJson | ConvertFrom-Json

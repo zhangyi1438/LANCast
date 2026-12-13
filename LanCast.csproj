@@ -32,6 +32,7 @@
     <Compile Include="src\Core\AudioPlaybackService.cs" />
     <Compile Include="src\Core\ClipboardService.cs" />
     <Compile Include="src\Core\FileTransferService.cs" />
+    <Compile Include="src\Core\QrCodeGenerator.cs" />
     <Compile Include="src\Core\LanDiscoveryService.cs" />
     <Compile Include="src\Network\WebSocketProtocol.cs" />
     <Compile Include="src\Network\LanCastServer.cs" />

@@ -387,6 +387,20 @@ namespace LanCast.Network
                 return;
             }
 
+            if (method == "GET" && path == "/manifest.json")
+            {
+                byte[] manifest = Encoding.UTF8.GetBytes(WebClientAssets.GetManifestJson());
+                WriteHttpResponse(stream, 200, "OK", "application/manifest+json; charset=utf-8", manifest);
+                return;
+            }
+
+            if (method == "GET" && path == "/icon.svg")
+            {
+                byte[] svg = Encoding.UTF8.GetBytes(WebClientAssets.GetAppIconSvg());
+                WriteHttpResponse(stream, 200, "OK", "image/svg+xml", svg);
+                return;
+            }
+
             if (method == "GET" && path == "/api/info")
             {
                 List<MonitorInfo> mons = ScreenCaptureService.GetMonitors();
@@ -844,7 +858,7 @@ namespace LanCast.Network
             Log(string.Format("设备已接入: {0} ({1} / {2}) - 权限: {3}",
                 session.RemoteIp,
                 session.ClientName,
-                session.ClientType == "desktop" ? "桌面端" : "浏览器",
+                session.ClientType == "desktop" ? "桌面端" : (session.ClientType == "mobile" ? "手机端" : "浏览器"),
                 session.CanControl ? "完全控制" : "仅观看"));
             NotifyClientsChanged();
         }
