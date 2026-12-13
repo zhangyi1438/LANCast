@@ -18,6 +18,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class LanCastClient {
@@ -25,6 +27,7 @@ public class LanCastClient {
         void onAuthenticated(Protocol.AuthInfo info);
         void onAuthFailed(String error);
         void onVideoFrame(byte[] jpegBytes, int width, int height, int monitorIndex);
+        void onVideoDelta(int width, int height, List<Protocol.VideoTile> tiles, int totalBytes);
         void onAudioPacket(byte[] pcmBytes, int sampleRate, int channels);
         void onClipboardReceived(String text);
         void onMonitorsUpdated(List<Protocol.MonitorInfo> monitors);
@@ -41,6 +44,11 @@ public class LanCastClient {
     private final Object sendLock = new Object();
     private final Object mouseWaitLock = new Object();
     private final AtomicInteger pendingMousePacked = new AtomicInteger(-1);
+    private final ExecutorService sendExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "LanCast-CtrlSend");
+        t.setDaemon(true);
+        return t;
+    });
 
     private Socket socket;
     private InputStream in;
@@ -80,7 +88,7 @@ public class LanCastClient {
 
         socket = new Socket();
         socket.setTcpNoDelay(true);
-        socket.setReceiveBufferSize(262144);
+        socket.setReceiveBufferSize(524288);
         socket.setSendBufferSize(65536);
         socket.connect(new InetSocketAddress(host, port), 5000);
         socket.setSoTimeout(10000);
@@ -146,6 +154,7 @@ public class LanCastClient {
             String model = Build.MODEL != null ? Build.MODEL : "Android";
             auth.put("clientName", model + " (APK)");
             auth.put("clientType", "mobile");
+            auth.put("supportsDelta", true);
             sendJson(auth);
         } catch (Exception ignored) {
         }
@@ -369,15 +378,11 @@ public class LanCastClient {
     }
 
     private void sendBinaryAsync(byte[] payload) {
-        Thread t = new Thread(() -> sendBinary(payload), "LanCast-SendBin");
-        t.setDaemon(true);
-        t.start();
+        sendExecutor.execute(() -> sendBinary(payload));
     }
 
     private void sendJsonAsync(JSONObject obj) {
-        Thread t = new Thread(() -> sendJson(obj), "LanCast-SendJson");
-        t.setDaemon(true);
-        t.start();
+        sendExecutor.execute(() -> sendJson(obj));
     }
 
     private void sendBinary(byte[] payload) {
@@ -446,6 +451,30 @@ public class LanCastClient {
             byte[] jpeg = new byte[data.length - 14];
             System.arraycopy(data, 14, jpeg, 0, jpeg.length);
             listener.onVideoFrame(jpeg, w, h, monIdx);
+        } else if (type == Protocol.PKT_VIDEO_DELTA && data.length > 8) {
+            int w = (data[2] & 0xFF) | ((data[3] & 0xFF) << 8);
+            int h = (data[4] & 0xFF) | ((data[5] & 0xFF) << 8);
+            int count = (data[6] & 0xFF) | ((data[7] & 0xFF) << 8);
+            int pos = 8;
+            List<Protocol.VideoTile> tiles = new ArrayList<>(count);
+            for (int i = 0; i < count && pos + 12 <= data.length; i++) {
+                Protocol.VideoTile tile = new Protocol.VideoTile();
+                tile.x = (data[pos] & 0xFF) | ((data[pos + 1] & 0xFF) << 8);
+                tile.y = (data[pos + 2] & 0xFF) | ((data[pos + 3] & 0xFF) << 8);
+                tile.width = (data[pos + 4] & 0xFF) | ((data[pos + 5] & 0xFF) << 8);
+                tile.height = (data[pos + 6] & 0xFF) | ((data[pos + 7] & 0xFF) << 8);
+                int jlen = (data[pos + 8] & 0xFF) | ((data[pos + 9] & 0xFF) << 8)
+                         | ((data[pos + 10] & 0xFF) << 16) | ((data[pos + 11] & 0xFF) << 24);
+                pos += 12;
+                if (jlen < 0 || pos + jlen > data.length) break;
+                tile.jpegBytes = new byte[jlen];
+                System.arraycopy(data, pos, tile.jpegBytes, 0, jlen);
+                pos += jlen;
+                tiles.add(tile);
+            }
+            if (!tiles.isEmpty()) {
+                listener.onVideoDelta(w, h, tiles, data.length);
+            }
         } else if (type == Protocol.PKT_AUDIO && data.length > 7) {
             int rate = (data[1] & 0xFF) | ((data[2] & 0xFF) << 8)
                      | ((data[3] & 0xFF) << 16) | ((data[4] & 0xFF) << 24);

@@ -262,7 +262,7 @@ namespace LanCast.UI
 
             _cbDefaultQuality = Theme.CreateComboBox(74);
             _cbDefaultQuality.Items.AddRange(new object[] { "画质85", "画质72", "画质55" });
-            _cbDefaultQuality.SelectedIndex = 1;
+            _cbDefaultQuality.SelectedIndex = 0;
             _cbDefaultQuality.Location = new Point(296, 42);
             _cbDefaultQuality.SelectedIndexChanged += delegate { SyncConfigLive(); };
             featCard.Controls.Add(_cbDefaultQuality);

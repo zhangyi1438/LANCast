@@ -73,9 +73,9 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
     private boolean dragHoldLock = false;
     private boolean isLandscape = false;
     private int monitorIndex = 0;
-    private int quality = 72;
-    private int targetFps = 30;
-    private int scalePercent = 75;
+    private int quality = 85;
+    private int targetFps = 45;
+    private int scalePercent = 100;
     private float sensitivity = 1.4f;
     private int lastRtt = -1;
     private int lastW = 0, lastH = 0;
@@ -94,8 +94,9 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
             String mode = canvasView != null && canvasView.isTrackpadMode() ? "触控板" : "直触";
             String rtt = lastRtt >= 0 ? (lastRtt + "ms") : "--";
             String kb = (bytes / 1024) + "KB/s";
+            String res = lastW > 0 ? (" · " + lastW + "x" + lastH) : "";
             if (tvHud != null) {
-                tvHud.setText(mode + " · " + fps + " FPS · " + rtt + " · " + kb);
+                tvHud.setText(mode + " · " + fps + " FPS" + res + " · " + rtt + " · " + kb);
             }
             uiHandler.postDelayed(this, 1000);
         }
@@ -556,6 +557,39 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
         box.setPadding(dp(20), dp(14), dp(20), dp(10));
         sv.addView(box);
 
+        // Quick Quality Presets
+        TextView lblPreset = new TextView(this);
+        lblPreset.setText("一键画质与帧率预设");
+        lblPreset.setTextColor(Color.parseColor("#93C5FD"));
+        box.addView(lblPreset);
+
+        LinearLayout presetRow = new LinearLayout(this);
+        presetRow.setOrientation(LinearLayout.HORIZONTAL);
+        presetRow.setPadding(0, dp(6), 0, dp(12));
+        String[] pLabels = new String[] { "超清原画", "高帧丝滑", "弱网省流" };
+        int[][] pVals = new int[][] { { 100, 88, 35 }, { 100, 82, 60 }, { 75, 74, 45 } };
+        for (int i = 0; i < pLabels.length; i++) {
+            final int[] pv = pVals[i];
+            final String pl = pLabels[i];
+            Button pb = new Button(this);
+            pb.setText(pl);
+            pb.setTextColor(Color.WHITE);
+            pb.setTextSize(12);
+            pb.setAllCaps(false);
+            pb.setBackground(roundBg(Color.parseColor("#1D4ED8"), 8, 0));
+            pb.setOnClickListener(v -> {
+                scalePercent = pv[0];
+                quality = pv[1];
+                targetFps = pv[2];
+                pushSettings();
+                toast("已切换: " + pl + " (" + scalePercent + "% / Q" + quality + " / " + targetFps + "FPS)");
+            });
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            plp.rightMargin = dp(6);
+            presetRow.addView(pb, plp);
+        }
+        box.addView(presetRow);
+
         // Scale buttons
         TextView lblScale = new TextView(this);
         lblScale.setText("画面缩放比例（当前: " + scalePercent + "%）");
@@ -870,13 +904,13 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
             canvasView.setCanControl(canControl);
             monitors = info.monitors;
             monitorIndex = info.monitorIndex;
-            quality = info.quality;
-            targetFps = info.fps;
-            scalePercent = 75;
+            quality = 85;
+            targetFps = 45;
+            scalePercent = 100;
             audioOn = info.audioEnabled;
             audioPlayer.setMuted(!audioOn);
             pushSettings();
-            toast("已连接到 " + machineName);
+            toast("已连接到 " + machineName + "（100% 原画质）");
         });
     }
 
@@ -895,6 +929,15 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
         lastW = width;
         lastH = height;
         canvasView.submitJpegFrame(jpegBytes);
+    }
+
+    @Override
+    public void onVideoDelta(int width, int height, List<Protocol.VideoTile> tiles, int totalBytes) {
+        frameCounter.incrementAndGet();
+        byteCounter.addAndGet(totalBytes);
+        lastW = width;
+        lastH = height;
+        canvasView.submitDeltaTiles(width, height, tiles);
     }
 
     @Override

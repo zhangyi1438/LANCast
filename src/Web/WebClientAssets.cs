@@ -351,13 +351,13 @@ namespace LanCast.Web
       </select>
       <div class=""slider-wrap"">
         <span>画质</span>
-        <input id=""qualitySlider"" type=""range"" min=""20"" max=""92"" value=""72"">
-        <span id=""qualityVal"">72</span>
+        <input id=""qualitySlider"" type=""range"" min=""20"" max=""95"" value=""85"">
+        <span id=""qualityVal"">85</span>
       </div>
       <div class=""slider-wrap"">
         <span>帧率</span>
-        <input id=""fpsSlider"" type=""range"" min=""5"" max=""60"" value=""30"">
-        <span id=""fpsVal"">30</span>
+        <input id=""fpsSlider"" type=""range"" min=""5"" max=""60"" value=""45"">
+        <span id=""fpsVal"">45</span>
       </div>
     </div>
     <div class=""tb-group"">
@@ -470,18 +470,18 @@ namespace LanCast.Web
     <div class=""sheet-row"">
       <span>画面分辨率缩放</span>
       <select id=""mScaleSelect"">
-        <option value=""100"">100% 原画</option>
-        <option value=""75"">75% 流畅（手机推荐）</option>
-        <option value=""50"">50% 省流极速</option>
+        <option value=""100"">100% 原画（推荐超清）</option>
+        <option value=""75"">75% 流畅</option>
+        <option value=""50"">50% 弱网省流</option>
       </select>
     </div>
     <div class=""sheet-row"">
-      <span>画质 (<b id=""mQualityVal"">72</b>)</span>
-      <input id=""mQualitySlider"" type=""range"" min=""20"" max=""92"" value=""72"" style=""width:160px; accent-color:var(--accent);"">
+      <span>画质 (<b id=""mQualityVal"">85</b>)</span>
+      <input id=""mQualitySlider"" type=""range"" min=""20"" max=""95"" value=""85"" style=""width:160px; accent-color:var(--accent);"">
     </div>
     <div class=""sheet-row"">
-      <span>帧率 (<b id=""mFpsVal"">30</b> FPS)</span>
-      <input id=""mFpsSlider"" type=""range"" min=""5"" max=""60"" value=""30"" style=""width:160px; accent-color:var(--accent);"">
+      <span>帧率 (<b id=""mFpsVal"">45</b> FPS)</span>
+      <input id=""mFpsSlider"" type=""range"" min=""5"" max=""60"" value=""45"" style=""width:160px; accent-color:var(--accent);"">
     </div>
     <div class=""sheet-row"">
       <span>触控板灵敏度 (<b id=""mSensVal"">1.4</b>x)</span>
@@ -577,7 +577,8 @@ namespace LanCast.Web
   var stage = document.getElementById('stage');
   var canvas = document.getElementById('screenCanvas');
   var ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
-  if (ctx) ctx.imageSmoothingQuality = 'low';
+  if (ctx) ctx.imageSmoothingQuality = 'high';
+  var renderChain = Promise.resolve();
 
   function detectDeviceName() {
     var ua = navigator.userAgent || '';
@@ -667,7 +668,8 @@ namespace LanCast.Web
         type: 'auth',
         password: document.getElementById('passwordInput').value,
         clientName: document.getElementById('clientNameInput').value || detectDeviceName(),
-        clientType: isMobileUi ? 'mobile' : 'web'
+        clientType: isMobileUi ? 'mobile' : 'web',
+        supportsDelta: true
       });
     };
 
@@ -716,13 +718,13 @@ namespace LanCast.Web
       updatePermBadge();
       populateMonitors(msg.monitors || [], msg.settings ? msg.settings.monitorIndex : 0);
       if (msg.settings) {
-        var q = msg.settings.quality || 72;
-        var fps = msg.settings.fps || 30;
-        var sc = isMobileUi ? 75 : (msg.settings.scale || 100);
+        var q = Math.max(85, msg.settings.quality || 85);
+        var fps = isMobileUi ? 45 : (msg.settings.fps || 30);
+        var sc = 100;
         syncSettingInputs(q, fps, sc);
         audioOn = !!msg.audioEnabled && !!msg.settings.audio;
         updateAudioBtn();
-        if (isMobileUi) pushSettings();
+        pushSettings();
       }
       document.getElementById('loginView').classList.add('hidden');
       document.getElementById('viewerView').classList.remove('hidden');
@@ -798,7 +800,29 @@ namespace LanCast.Web
       var jpegSlice = new Uint8Array(buf, 14);
       var blob = new Blob([jpegSlice], { type: 'image/jpeg' });
       frameCount++;
-      renderFrameBlob(blob);
+      renderFullFrameBlob(blob);
+    } else if (pktType === 6 && buf.byteLength > 8) {
+      var dw = view.getUint16(2, true);
+      var dh = view.getUint16(4, true);
+      var cnt = view.getUint16(6, true);
+      screenW = dw; screenH = dh;
+      var pos = 8;
+      var tiles = [];
+      for (var ti = 0; ti < cnt && pos + 12 <= buf.byteLength; ti++) {
+        var tx = view.getUint16(pos, true);
+        var ty = view.getUint16(pos + 2, true);
+        var tw = view.getUint16(pos + 4, true);
+        var th = view.getUint16(pos + 6, true);
+        var jlen = view.getInt32(pos + 8, true);
+        pos += 12;
+        if (jlen <= 0 || pos + jlen > buf.byteLength) break;
+        tiles.push({ x: tx, y: ty, blob: new Blob([new Uint8Array(buf, pos, jlen)], { type: 'image/jpeg' }) });
+        pos += jlen;
+      }
+      if (tiles.length > 0) {
+        frameCount++;
+        renderDeltaTiles(dw, dh, tiles);
+      }
     } else if (pktType === 2 && buf.byteLength > 7) {
       if (!audioOn) return;
       var sampleRate = view.getInt32(1, true);
@@ -807,36 +831,47 @@ namespace LanCast.Web
     }
   }
 
-  function renderFrameBlob(blob) {
-    if (rendering) { pendingBlob = blob; return; }
-    rendering = true;
+  function decodeBlobToDrawable(blob) {
     if (window.createImageBitmap) {
-      createImageBitmap(blob).then(function(bmp) {
+      return createImageBitmap(blob);
+    }
+    return new Promise(function(resolve, reject) {
+      var url = URL.createObjectURL(blob);
+      var img = new Image();
+      img.onload = function() { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = function(e) { URL.revokeObjectURL(url); reject(e); };
+      img.src = url;
+    });
+  }
+
+  function renderFullFrameBlob(blob) {
+    renderChain = renderChain.then(function() {
+      return decodeBlobToDrawable(blob).then(function(bmp) {
         if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
           canvas.width = bmp.width;
           canvas.height = bmp.height;
         }
         ctx.drawImage(bmp, 0, 0);
-        bmp.close();
-        rendering = false;
-        if (pendingBlob) { var n = pendingBlob; pendingBlob = null; renderFrameBlob(n); }
-      }).catch(function() { rendering = false; });
-    } else {
-      var url = URL.createObjectURL(blob);
-      var img = new Image();
-      img.onload = function() {
-        if (canvas.width !== img.width || canvas.height !== img.height) {
-          canvas.width = img.width;
-          canvas.height = img.height;
+        if (bmp.close) bmp.close();
+      });
+    }).catch(function() {});
+  }
+
+  function renderDeltaTiles(dw, dh, tiles) {
+    renderChain = renderChain.then(function() {
+      return Promise.all(tiles.map(function(t) {
+        return decodeBlobToDrawable(t.blob).then(function(bmp) { return { x: t.x, y: t.y, bmp: bmp }; });
+      })).then(function(decoded) {
+        if (canvas.width !== dw || canvas.height !== dh) {
+          canvas.width = dw;
+          canvas.height = dh;
         }
-        ctx.drawImage(img, 0, 0);
-        URL.revokeObjectURL(url);
-        rendering = false;
-        if (pendingBlob) { var n = pendingBlob; pendingBlob = null; renderFrameBlob(n); }
-      };
-      img.onerror = function() { URL.revokeObjectURL(url); rendering = false; };
-      img.src = url;
-    }
+        for (var i = 0; i < decoded.length; i++) {
+          ctx.drawImage(decoded[i].bmp, decoded[i].x, decoded[i].y);
+          if (decoded[i].bmp.close) decoded[i].bmp.close();
+        }
+      });
+    }).catch(function() {});
   }
 
   // Stats ticker

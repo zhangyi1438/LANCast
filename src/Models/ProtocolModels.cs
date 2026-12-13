@@ -153,7 +153,7 @@ namespace LanCast.Models
             EnableFileTransfer = true;
             ShowCursor = true;
             DefaultMonitorIndex = 0;
-            DefaultQuality = 72;
+            DefaultQuality = 85;
             DefaultFps = 30;
             DefaultScalePercent = 100;
             SharedFolder = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SharedFiles");

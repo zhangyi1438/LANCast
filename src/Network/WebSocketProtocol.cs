@@ -29,6 +29,7 @@ namespace LanCast.Network
         // Server -> Client binary packet types
         public const byte PacketTypeVideo = 0x01;
         public const byte PacketTypeAudio = 0x02;
+        public const byte PacketTypeVideoDelta = 0x06; // Dirty-tile delta update: [0x06, mon, wLo, wHi, hLo, hHi, cntLo, cntHi, tiles...]
 
         // Client -> Server ultra-low-latency binary input packet types
         public const byte PacketTypeMouseMove = 0x03;  // 5 bytes: [0x03, xLo, xHi, yLo, yHi]
@@ -96,6 +97,46 @@ namespace LanCast.Network
                 buf[6 + i] = (byte)((timestampMs >> (i * 8)) & 0xFF);
             }
             Buffer.BlockCopy(jpegBytes, 0, buf, 14, jpegBytes.Length);
+            return buf;
+        }
+
+        public static byte[] BuildVideoDeltaPacket(byte monitorIndex, int width, int height, System.Collections.Generic.List<LanCast.Core.VideoTile> tiles)
+        {
+            int totalLen = 8;
+            for (int i = 0; i < tiles.Count; i++)
+            {
+                totalLen += 12 + tiles[i].JpegBytes.Length;
+            }
+            byte[] buf = new byte[totalLen];
+            buf[0] = PacketTypeVideoDelta;
+            buf[1] = monitorIndex;
+            buf[2] = (byte)(width & 0xFF);
+            buf[3] = (byte)((width >> 8) & 0xFF);
+            buf[4] = (byte)(height & 0xFF);
+            buf[5] = (byte)((height >> 8) & 0xFF);
+            int cnt = tiles.Count;
+            buf[6] = (byte)(cnt & 0xFF);
+            buf[7] = (byte)((cnt >> 8) & 0xFF);
+            int pos = 8;
+            for (int i = 0; i < cnt; i++)
+            {
+                LanCast.Core.VideoTile t = tiles[i];
+                buf[pos++] = (byte)(t.X & 0xFF);
+                buf[pos++] = (byte)((t.X >> 8) & 0xFF);
+                buf[pos++] = (byte)(t.Y & 0xFF);
+                buf[pos++] = (byte)((t.Y >> 8) & 0xFF);
+                buf[pos++] = (byte)(t.Width & 0xFF);
+                buf[pos++] = (byte)((t.Width >> 8) & 0xFF);
+                buf[pos++] = (byte)(t.Height & 0xFF);
+                buf[pos++] = (byte)((t.Height >> 8) & 0xFF);
+                int jlen = t.JpegBytes.Length;
+                buf[pos++] = (byte)(jlen & 0xFF);
+                buf[pos++] = (byte)((jlen >> 8) & 0xFF);
+                buf[pos++] = (byte)((jlen >> 16) & 0xFF);
+                buf[pos++] = (byte)((jlen >> 24) & 0xFF);
+                Buffer.BlockCopy(t.JpegBytes, 0, buf, pos, jlen);
+                pos += jlen;
+            }
             return buf;
         }
 
@@ -180,8 +221,9 @@ namespace LanCast.Network
             else if (payloadLen > 65535) headerLen += 8;
             if (maskPayload) headerLen += 4;
 
-            // Fast zero-copy path for unmasked large server frames: write tiny header then payload directly
-            if (!maskPayload && payloadLen >= 4096)
+            // Coalesce header + payload into a single TCP write for unmasked frames up to 256 KB
+            // Prevents TCP_NODELAY from emitting a separate tiny 4-byte header packet before the JPEG payload
+            if (!maskPayload && payloadLen > 262144)
             {
                 byte[] hdr = new byte[headerLen];
                 hdr[0] = b0;

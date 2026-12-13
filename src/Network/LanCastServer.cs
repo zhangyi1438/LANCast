@@ -34,8 +34,12 @@ namespace LanCast.Network
             public volatile int TargetFps;
             public volatile int ScalePercent;
             public volatile bool NeedsKeyFrame;
+            public volatile bool SupportsDelta;
+            public volatile bool NeedsSharpRefinement;
             public volatile bool Closed;
             public long LastFrameSentMs;
+            public long LastMotionMs;
+            public double AvgSendMs;
             public DateTime ConnectedAt;
             public byte[] PendingVideoPacket;
             public int SenderScheduled; // 0 = idle, 1 = pump running
@@ -800,6 +804,7 @@ namespace LanCast.Network
             string password = JsonHelper.GetString(msg, "password", "");
             string clientName = JsonHelper.GetString(msg, "clientName", session.RemoteIp);
             string clientType = JsonHelper.GetString(msg, "clientType", "web");
+            session.SupportsDelta = JsonHelper.GetBool(msg, "supportsDelta", false);
 
             session.ClientName = string.IsNullOrWhiteSpace(clientName) ? session.RemoteIp : clientName;
             session.ClientType = clientType;
@@ -866,7 +871,6 @@ namespace LanCast.Network
         private void VideoBroadcastLoop()
         {
             Stopwatch sw = Stopwatch.StartNew();
-            long lastHeartbeatMs = 0;
             bool timerBoosted = false;
 
             try
@@ -904,8 +908,10 @@ namespace LanCast.Network
                     }
 
                     long nowMs = sw.ElapsedMilliseconds;
-                    bool heartbeatDue = (nowMs - lastHeartbeatMs) >= 1200;
                     long nextDueWaitMs = 33;
+
+                    // Only enable delta encoding when all active clients share the same monitor/scale or single client
+                    bool canUseSharedDelta = (active.Count == 1 && active[0].SupportsDelta);
 
                     Dictionary<string, CapturedFrame> frameCache = new Dictionary<string, CapturedFrame>();
 
@@ -915,7 +921,11 @@ namespace LanCast.Network
                         int interval = Math.Max(14, 1000 / Math.Max(1, s.TargetFps));
                         long elapsed = nowMs - s.LastFrameSentMs;
 
-                        if (!s.NeedsKeyFrame && elapsed < interval)
+                        // Sharp refinement: if a previous fullscreen motion frame lowered quality due to Wi-Fi load,
+                        // send a crisp full-quality frame 280ms after motion settles!
+                        bool refineDue = s.NeedsSharpRefinement && (nowMs - s.LastMotionMs >= 280);
+
+                        if (!s.NeedsKeyFrame && !refineDue && elapsed < interval)
                         {
                             long remain = interval - elapsed;
                             if (remain < nextDueWaitMs) nextDueWaitMs = remain;
@@ -931,17 +941,35 @@ namespace LanCast.Network
 
                         try
                         {
-                            bool forceEnc = s.NeedsKeyFrame || heartbeatDue;
-                            string cacheKey = s.MonitorIndex + "_" + s.Quality + "_" + s.ScalePercent + "_" + (forceEnc ? "1" : "0");
+                            bool forceFull = s.NeedsKeyFrame || refineDue;
+                            bool useDelta = canUseSharedDelta && s.SupportsDelta && !forceFull;
+
+                            // Wi-Fi adaptive bitrate for full-screen motion frames (keeps FPS smooth 25-60 even on weak Wi-Fi)
+                            int fullQ = s.Quality;
+                            bool qualityReduced = false;
+                            if (!refineDue && !s.NeedsKeyFrame)
+                            {
+                                if (s.AvgSendMs > 70) { fullQ = Math.Max(46, s.Quality - 28); qualityReduced = true; }
+                                else if (s.AvgSendMs > 40) { fullQ = Math.Max(56, s.Quality - 16); qualityReduced = true; }
+                                else if (s.AvgSendMs > 24) { fullQ = Math.Max(66, s.Quality - 8); qualityReduced = true; }
+                            }
+                            else if (refineDue)
+                            {
+                                fullQ = Math.Max(s.Quality, 88);
+                            }
+
+                            string cacheKey = s.MonitorIndex + "_" + fullQ + "_" + s.ScalePercent + "_" + (forceFull ? "F" : (useDelta ? "D" : "N"));
                             CapturedFrame frame;
                             if (!frameCache.TryGetValue(cacheKey, out frame))
                             {
-                                frame = _capture.CaptureJpeg(
+                                frame = _capture.CaptureFrame(
                                     s.MonitorIndex,
-                                    s.Quality,
+                                    fullQ,
                                     s.ScalePercent,
                                     _config.ShowCursor,
-                                    forceEnc);
+                                    forceFull,
+                                    useDelta,
+                                    Math.Max(s.Quality, 82));
                                 frameCache[cacheKey] = frame;
 
                                 if (!_loggedBackend && frame != null)
@@ -951,24 +979,42 @@ namespace LanCast.Network
                                 }
                             }
 
-                            if (frame != null && frame.Changed && frame.JpegBytes != null)
+                            if (frame != null && frame.Changed)
                             {
-                                byte[] packet = WebSocketProtocol.BuildVideoPacket(
-                                    (byte)frame.MonitorIndex,
-                                    frame.Width,
-                                    frame.Height,
-                                    frame.TimestampMs,
-                                    frame.JpegBytes);
+                                byte[] packet = null;
+                                if (frame.IsDelta && frame.Tiles != null && frame.Tiles.Count > 0)
+                                {
+                                    packet = WebSocketProtocol.BuildVideoDeltaPacket(
+                                        (byte)frame.MonitorIndex,
+                                        frame.Width,
+                                        frame.Height,
+                                        frame.Tiles);
+                                }
+                                else if (frame.JpegBytes != null)
+                                {
+                                    packet = WebSocketProtocol.BuildVideoPacket(
+                                        (byte)frame.MonitorIndex,
+                                        frame.Width,
+                                        frame.Height,
+                                        frame.TimestampMs,
+                                        frame.JpegBytes);
+                                }
 
-                                s.NeedsKeyFrame = false;
-                                s.LastFrameSentMs = nowMs;
-                                if (heartbeatDue) lastHeartbeatMs = nowMs;
-
-                                EnqueueLatestVideoPacket(s, packet);
-                            }
-                            else
-                            {
-                                s.LastFrameSentMs = nowMs;
+                                if (packet != null)
+                                {
+                                    s.NeedsKeyFrame = false;
+                                    s.LastFrameSentMs = nowMs;
+                                    if (refineDue)
+                                    {
+                                        s.NeedsSharpRefinement = false;
+                                    }
+                                    else if (!frame.IsDelta && qualityReduced)
+                                    {
+                                        s.NeedsSharpRefinement = true;
+                                        s.LastMotionMs = nowMs;
+                                    }
+                                    EnqueueLatestVideoPacket(s, packet);
+                                }
                             }
                         }
                         catch { }
@@ -1003,13 +1049,18 @@ namespace LanCast.Network
         private void PumpSessionVideo(object state)
         {
             ClientSession session = (ClientSession)state;
+            Stopwatch sw = new Stopwatch();
             try
             {
                 while (!session.Closed && _running)
                 {
                     byte[] pkt = Interlocked.Exchange(ref session.PendingVideoPacket, null);
                     if (pkt == null) break;
+                    sw.Restart();
                     SendWsRaw(session, WsOpcode.Binary, pkt);
+                    sw.Stop();
+                    double ms = sw.Elapsed.TotalMilliseconds;
+                    session.AvgSendMs = session.AvgSendMs <= 0.1 ? ms : (session.AvgSendMs * 0.72 + ms * 0.28);
                 }
             }
             finally

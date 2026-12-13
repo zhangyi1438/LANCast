@@ -29,6 +29,7 @@ public final class Protocol {
     public static final byte PKT_MOUSE_MOVE = 0x03;
     public static final byte PKT_MOUSE_EVENT = 0x04;
     public static final byte PKT_KEY_EVENT = 0x05;
+    public static final byte PKT_VIDEO_DELTA = 0x06;
 
     public static final byte MOUSE_DOWN = 1;
     public static final byte MOUSE_UP = 2;
@@ -41,6 +42,14 @@ public final class Protocol {
 
     private static final Object MASK_LOCK = new Object();
     private static final Random MASK_RNG = new Random(new SecureRandom().nextLong());
+
+    public static class VideoTile {
+        public int x;
+        public int y;
+        public int width;
+        public int height;
+        public byte[] jpegBytes;
+    }
 
     public static class WsFrame {
         public int opcode;

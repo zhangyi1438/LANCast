@@ -31,6 +31,7 @@ namespace LanCast.Network
         public event Action<ClientAuthInfo> Authenticated;
         public event Action<string> AuthFailed;
         public event Action<byte[], int, int, int, long> VideoFrameReceived;
+        public event Action<int, int, List<LanCast.Core.VideoTile>, int> VideoDeltaReceived;
         public event Action<byte[], int, int> AudioPacketReceived;
         public event Action<string> ClipboardReceived;
         public event Action<List<MonitorInfo>> MonitorsUpdated;
@@ -157,7 +158,8 @@ namespace LanCast.Network
                 { "type", "auth" },
                 { "password", password ?? "" },
                 { "clientName", string.IsNullOrWhiteSpace(clientName) ? Environment.MachineName : clientName },
-                { "clientType", "desktop" }
+                { "clientType", "desktop" },
+                { "supportsDelta", true }
             });
         }
 
@@ -522,6 +524,33 @@ namespace LanCast.Network
 
                 Action<byte[], int, int, int, long> h = VideoFrameReceived;
                 if (h != null) h(jpeg, width, height, monitorIdx, ts);
+            }
+            else if (pktType == WebSocketProtocol.PacketTypeVideoDelta && data.Length > 8)
+            {
+                int width = data[2] | (data[3] << 8);
+                int height = data[4] | (data[5] << 8);
+                int count = data[6] | (data[7] << 8);
+                int pos = 8;
+                List<LanCast.Core.VideoTile> tiles = new List<LanCast.Core.VideoTile>(count);
+                for (int i = 0; i < count && pos + 12 <= data.Length; i++)
+                {
+                    int tx = data[pos] | (data[pos + 1] << 8);
+                    int ty = data[pos + 2] | (data[pos + 3] << 8);
+                    int tw = data[pos + 4] | (data[pos + 5] << 8);
+                    int th = data[pos + 6] | (data[pos + 7] << 8);
+                    int jlen = data[pos + 8] | (data[pos + 9] << 8) | (data[pos + 10] << 16) | (data[pos + 11] << 24);
+                    pos += 12;
+                    if (jlen <= 0 || pos + jlen > data.Length) break;
+                    byte[] tb = new byte[jlen];
+                    Buffer.BlockCopy(data, pos, tb, 0, jlen);
+                    pos += jlen;
+                    tiles.Add(new LanCast.Core.VideoTile { X = tx, Y = ty, Width = tw, Height = th, JpegBytes = tb });
+                }
+                if (tiles.Count > 0)
+                {
+                    Action<int, int, List<LanCast.Core.VideoTile>, int> dh = VideoDeltaReceived;
+                    if (dh != null) dh(width, height, tiles, data.Length);
+                }
             }
             else if (pktType == WebSocketProtocol.PacketTypeAudio && data.Length > 7)
             {

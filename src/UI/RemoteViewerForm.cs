@@ -61,6 +61,43 @@ namespace LanCast.UI
             Invalidate();
         }
 
+        public void ApplyDeltaTiles(int screenW, int screenH, List<VideoTile> tiles)
+        {
+            lock (_frameLock)
+            {
+                Bitmap fb = _currentFrame != null ? (_currentFrame.Image as Bitmap) : null;
+                if (fb == null || fb.Width != screenW || fb.Height != screenH || _currentFrame.Stream != null)
+                {
+                    Bitmap newFb = new Bitmap(Math.Max(1, screenW), Math.Max(1, screenH), System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+                    if (_currentFrame != null && _currentFrame.Image != null)
+                    {
+                        using (Graphics gCopy = Graphics.FromImage(newFb))
+                        {
+                            gCopy.DrawImage(_currentFrame.Image, 0, 0, newFb.Width, newFb.Height);
+                        }
+                        _currentFrame.Dispose();
+                    }
+                    _currentFrame = new DecodedFrame(newFb, null);
+                    fb = newFb;
+                }
+
+                using (Graphics g = Graphics.FromImage(fb))
+                {
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    for (int i = 0; i < tiles.Count; i++)
+                    {
+                        VideoTile t = tiles[i];
+                        using (MemoryStream ms = new MemoryStream(t.JpegBytes, false))
+                        using (Image tileImg = Image.FromStream(ms, false, false))
+                        {
+                            g.DrawImage(tileImg, t.X, t.Y, t.Width, t.Height);
+                        }
+                    }
+                }
+            }
+            Invalidate();
+        }
+
         public bool TryMapPointToNormalized(Point clientPt, out double nx, out double ny)
         {
             Rectangle r = _destRect;
@@ -194,8 +231,17 @@ namespace LanCast.UI
         private int _lastW;
         private int _lastH;
 
-        // Dedicated non-blocking latest-frame JPEG decoder (keeps ReadLoop 100% non-blocking)
-        private byte[] _pendingJpeg;
+        // Dedicated non-blocking JPEG & Delta-Tile decoder queue
+        private class DecodeJob
+        {
+            public bool IsDelta;
+            public byte[] FullJpeg;
+            public int W;
+            public int H;
+            public List<VideoTile> Tiles;
+        }
+        private readonly object _decodeQueueLock = new object();
+        private readonly Queue<DecodeJob> _decodeQueue = new Queue<DecodeJob>();
         private readonly AutoResetEvent _decodeWake = new AutoResetEvent(false);
         private Thread _decodeThread;
         private volatile bool _decodeRunning = true;
@@ -336,6 +382,7 @@ namespace LanCast.UI
             _client.Authenticated += OnAuthenticated;
             _client.AuthFailed += OnAuthFailed;
             _client.VideoFrameReceived += OnVideoFrame;
+            _client.VideoDeltaReceived += OnVideoDelta;
             _client.AudioPacketReceived += OnAudioPacket;
             _client.ClipboardReceived += OnRemoteClipboard;
             _client.MonitorsUpdated += OnMonitorsUpdated;
@@ -440,8 +487,26 @@ namespace LanCast.UI
             _lastW = w;
             _lastH = h;
 
-            // Latest-frame conflation: overwrite any undecoded older frame and wake decoder
-            Interlocked.Exchange(ref _pendingJpeg, jpegBytes);
+            lock (_decodeQueueLock)
+            {
+                // Full frame supersedes older queued frames
+                _decodeQueue.Clear();
+                _decodeQueue.Enqueue(new DecodeJob { IsDelta = false, FullJpeg = jpegBytes, W = w, H = h });
+            }
+            _decodeWake.Set();
+        }
+
+        private void OnVideoDelta(int w, int h, List<VideoTile> tiles, int totalBytes)
+        {
+            Interlocked.Increment(ref _frameCounter);
+            Interlocked.Add(ref _byteCounter, totalBytes);
+            _lastW = w;
+            _lastH = h;
+
+            lock (_decodeQueueLock)
+            {
+                _decodeQueue.Enqueue(new DecodeJob { IsDelta = true, W = w, H = h, Tiles = tiles });
+            }
             _decodeWake.Set();
         }
 
@@ -449,27 +514,31 @@ namespace LanCast.UI
         {
             while (_decodeRunning)
             {
-                byte[] jpeg = Interlocked.Exchange(ref _pendingJpeg, null);
-                if (jpeg == null)
+                DecodeJob job = null;
+                lock (_decodeQueueLock)
+                {
+                    if (_decodeQueue.Count > 0) job = _decodeQueue.Dequeue();
+                }
+                if (job == null)
                 {
                     _decodeWake.WaitOne(100);
                     continue;
                 }
 
-                MemoryStream ms = null;
-                Image img = null;
                 try
                 {
-                    ms = new MemoryStream(jpeg, false);
-                    // Disable embedded color profile & slow validation for ~2x faster GDI+ JPEG decoding
-                    img = Image.FromStream(ms, false, false);
-                    _canvas.SetFrame(new DecodedFrame(img, ms));
+                    if (!job.IsDelta && job.FullJpeg != null)
+                    {
+                        MemoryStream ms = new MemoryStream(job.FullJpeg, false);
+                        Image img = Image.FromStream(ms, false, false);
+                        _canvas.SetFrame(new DecodedFrame(img, ms));
+                    }
+                    else if (job.IsDelta && job.Tiles != null)
+                    {
+                        _canvas.ApplyDeltaTiles(job.W, job.H, job.Tiles);
+                    }
                 }
-                catch
-                {
-                    if (img != null) { try { img.Dispose(); } catch { } }
-                    if (ms != null) { try { ms.Dispose(); } catch { } }
-                }
+                catch { }
             }
         }
 

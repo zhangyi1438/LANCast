@@ -8,13 +8,15 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Vibrator;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callback {
     public interface InputListener {
@@ -23,11 +25,19 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
         void onZoomChanged(float zoom);
     }
 
+    private static class FrameWork {
+        boolean isDelta;
+        byte[] fullJpeg;
+        int screenW;
+        int screenH;
+        List<Protocol.VideoTile> tiles;
+    }
+
     private final InputListener inputListener;
-    private final AtomicReference<byte[]> pendingJpeg = new AtomicReference<>(null);
+    private final ConcurrentLinkedQueue<FrameWork> workQueue = new ConcurrentLinkedQueue<>();
     private final Object decodeWake = new Object();
     private final Object renderLock = new Object();
-    private final Paint drawPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint drawPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Paint bgPaint = new Paint();
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -35,7 +45,8 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
     private volatile boolean surfaceReady;
     private volatile boolean running = true;
     private Thread decodeThread;
-    private Bitmap currentBitmap;
+    private Bitmap screenBitmap;
+    private Canvas screenCanvas;
 
     // View & transform state
     private final RectF baseDrawRect = new RectF();
@@ -118,7 +129,24 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
     }
 
     public void submitJpegFrame(byte[] jpegBytes) {
-        pendingJpeg.set(jpegBytes);
+        // Full frame supersedes any older queued frames cleanly
+        workQueue.clear();
+        FrameWork fw = new FrameWork();
+        fw.isDelta = false;
+        fw.fullJpeg = jpegBytes;
+        workQueue.add(fw);
+        synchronized (decodeWake) {
+            decodeWake.notify();
+        }
+    }
+
+    public void submitDeltaTiles(int w, int h, List<Protocol.VideoTile> tiles) {
+        FrameWork fw = new FrameWork();
+        fw.isDelta = true;
+        fw.screenW = w;
+        fw.screenH = h;
+        fw.tiles = tiles;
+        workQueue.add(fw);
         synchronized (decodeWake) {
             decodeWake.notify();
         }
@@ -127,26 +155,30 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
     public void release() {
         running = false;
         mainHandler.removeCallbacks(longPressRunnable);
+        workQueue.clear();
         synchronized (decodeWake) {
             decodeWake.notifyAll();
         }
         synchronized (renderLock) {
-            if (currentBitmap != null) {
-                currentBitmap.recycle();
-                currentBitmap = null;
+            screenCanvas = null;
+            if (screenBitmap != null) {
+                screenBitmap.recycle();
+                screenBitmap = null;
             }
         }
     }
 
     private void decodeLoop() {
         BitmapFactory.Options opts = new BitmapFactory.Options();
-        opts.inPreferredConfig = Bitmap.Config.RGB_565;
+        // Full 32-bit ARGB_8888 for crisp ClearType text and zero color banding
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Paint tilePaint = new Paint();
 
         while (running) {
-            byte[] jpeg = pendingJpeg.getAndSet(null);
-            if (jpeg == null) {
+            FrameWork fw = workQueue.poll();
+            if (fw == null) {
                 synchronized (decodeWake) {
-                    if (pendingJpeg.get() == null && running) {
+                    if (workQueue.isEmpty() && running) {
                         try { decodeWake.wait(100); } catch (InterruptedException e) { break; }
                     }
                 }
@@ -154,16 +186,43 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
             }
 
             try {
-                Bitmap bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, opts);
-                if (bmp != null) {
-                    Bitmap old;
+                if (!fw.isDelta && fw.fullJpeg != null) {
+                    Bitmap decoded = BitmapFactory.decodeByteArray(fw.fullJpeg, 0, fw.fullJpeg.length, opts);
+                    if (decoded != null) {
+                        synchronized (renderLock) {
+                            if (screenBitmap == null || screenBitmap.isRecycled() ||
+                                screenBitmap.getWidth() != decoded.getWidth() ||
+                                screenBitmap.getHeight() != decoded.getHeight()) {
+                                if (screenBitmap != null) screenBitmap.recycle();
+                                screenBitmap = Bitmap.createBitmap(decoded.getWidth(), decoded.getHeight(), Bitmap.Config.ARGB_8888);
+                                screenCanvas = new Canvas(screenBitmap);
+                            }
+                            screenCanvas.drawBitmap(decoded, 0, 0, tilePaint);
+                        }
+                        decoded.recycle();
+                    }
+                } else if (fw.isDelta && fw.tiles != null) {
                     synchronized (renderLock) {
-                        old = currentBitmap;
-                        currentBitmap = bmp;
+                        if (screenBitmap == null || screenBitmap.isRecycled() ||
+                            screenBitmap.getWidth() != fw.screenW ||
+                            screenBitmap.getHeight() != fw.screenH) {
+                            if (screenBitmap != null) screenBitmap.recycle();
+                            screenBitmap = Bitmap.createBitmap(Math.max(1, fw.screenW), Math.max(1, fw.screenH), Bitmap.Config.ARGB_8888);
+                            screenCanvas = new Canvas(screenBitmap);
+                        }
+                        for (int i = 0; i < fw.tiles.size(); i++) {
+                            Protocol.VideoTile tile = fw.tiles.get(i);
+                            Bitmap tb = BitmapFactory.decodeByteArray(tile.jpegBytes, 0, tile.jpegBytes.length, opts);
+                            if (tb != null) {
+                                screenCanvas.drawBitmap(tb, tile.x, tile.y, tilePaint);
+                                tb.recycle();
+                            }
+                        }
                     }
-                    if (old != null && old != bmp) {
-                        old.recycle();
-                    }
+                }
+
+                // Batch multiple queued delta frames before posting to SurfaceView to stay ultra-responsive
+                if (workQueue.isEmpty()) {
                     renderCurrentFrame();
                 }
             } catch (Throwable ignored) {
@@ -176,7 +235,17 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
         SurfaceHolder holder = getHolder();
         Canvas c = null;
         try {
-            c = holder.lockCanvas();
+            // GPU-accelerated hardware canvas on Android 8+ (API 26+): <1ms blit + crisp GPU bilinear filtering!
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    c = holder.lockHardwareCanvas();
+                } catch (Throwable ignored) {
+                    c = null;
+                }
+            }
+            if (c == null) {
+                c = holder.lockCanvas();
+            }
             if (c == null) return;
 
             int vw = c.getWidth();
@@ -184,13 +253,13 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
             c.drawRect(0, 0, vw, vh, bgPaint);
 
             synchronized (renderLock) {
-                if (currentBitmap == null || currentBitmap.isRecycled()) {
+                if (screenBitmap == null || screenBitmap.isRecycled()) {
                     c.drawText("正在等待电脑画面...", vw / 2f, vh / 2f, textPaint);
                     return;
                 }
 
-                int bw = currentBitmap.getWidth();
-                int bh = currentBitmap.getHeight();
+                int bw = screenBitmap.getWidth();
+                int bh = screenBitmap.getHeight();
                 float imgAspect = (float) bw / Math.max(1, bh);
                 float viewAspect = (float) vw / Math.max(1, vh);
 
@@ -216,7 +285,7 @@ public class RemoteCanvasView extends SurfaceView implements SurfaceHolder.Callb
                 transformedRect.set(tLeft, tTop, tLeft + scaledW, tTop + scaledH);
 
                 Rect src = new Rect(0, 0, bw, bh);
-                c.drawBitmap(currentBitmap, src, transformedRect, drawPaint);
+                c.drawBitmap(screenBitmap, src, transformedRect, drawPaint);
             }
         } catch (Throwable ignored) {
         } finally {

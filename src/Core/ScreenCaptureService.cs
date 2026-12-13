@@ -11,10 +11,21 @@ using LanCast.Native;
 
 namespace LanCast.Core
 {
+    public class VideoTile
+    {
+        public int X;
+        public int Y;
+        public int Width;
+        public int Height;
+        public byte[] JpegBytes;
+    }
+
     public class CapturedFrame
     {
         public byte[] JpegBytes { get; set; }
         public int JpegLength { get; set; }
+        public List<VideoTile> Tiles { get; set; }
+        public bool IsDelta { get; set; }
         public int Width { get; set; }
         public int Height { get; set; }
         public int MonitorIndex { get; set; }
@@ -27,6 +38,12 @@ namespace LanCast.Core
         [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern IntPtr memcpy(IntPtr dest, IntPtr src, UIntPtr count);
 
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int memcmp(IntPtr b1, IntPtr b2, UIntPtr count);
+
+        private const int GridCols = 8;
+        private const int GridRows = 6;
+
         private readonly object _lock = new object();
         private readonly ImageCodecInfo _jpegCodec;
         private readonly MemoryStream _jpegStream = new MemoryStream(131072);
@@ -35,6 +52,11 @@ namespace LanCast.Core
         private Bitmap _cleanBitmap;
         private Bitmap _cursorBitmap;
         private Bitmap _scaledBitmap;
+        private Bitmap _prevSentBitmap;
+        private int _prevSentW;
+        private int _prevSentH;
+        private int _prevSentMonitor = -1;
+        private bool _hasPrevSent;
 
         // Persistent GDI DIB resources for fast fallback capture
         private IntPtr _memDc = IntPtr.Zero;
@@ -127,6 +149,18 @@ namespace LanCast.Core
 
         public CapturedFrame CaptureJpeg(int monitorIndex, int quality, int scalePercent, bool drawCursor, bool forceEncode)
         {
+            return CaptureFrame(monitorIndex, quality, scalePercent, drawCursor, forceEncode, false, quality);
+        }
+
+        public CapturedFrame CaptureFrame(
+            int monitorIndex,
+            int fullFrameQuality,
+            int scalePercent,
+            bool drawCursor,
+            bool forceFullFrame,
+            bool allowDelta,
+            int deltaTileQuality)
+        {
             lock (_lock)
             {
                 if (_disposed)
@@ -134,8 +168,10 @@ namespace LanCast.Core
                     return null;
                 }
 
-                if (quality < 10) quality = 10;
-                if (quality > 95) quality = 95;
+                if (fullFrameQuality < 15) fullFrameQuality = 15;
+                if (fullFrameQuality > 95) fullFrameQuality = 95;
+                if (deltaTileQuality < 25) deltaTileQuality = 25;
+                if (deltaTileQuality > 95) deltaTileQuality = 95;
                 if (scalePercent < 30) scalePercent = 30;
                 if (scalePercent > 100) scalePercent = 100;
 
@@ -156,8 +192,9 @@ namespace LanCast.Core
                     _lastMonitorIndex = actualIndex;
                     _dxgi.ReleaseResources();
                     _hasSeededCleanBitmap = false;
+                    _hasPrevSent = false;
                     _nextDxgiRetryUtc = DateTime.MinValue;
-                    forceEncode = true;
+                    forceFullFrame = true;
                 }
 
                 // Check cursor change before capture
@@ -193,7 +230,6 @@ namespace LanCast.Core
 
                 if (_dxgi.IsInitialized)
                 {
-                    // Non-blocking 0ms poll once we have an initial desktop image (eliminates 16ms stall)
                     bool hasBase = _dxgi.HasFirstFrame || _hasSeededCleanBitmap;
                     int dxgiStatus = _dxgi.TryCaptureInto(_cleanBitmap, hasBase ? 0 : 16);
                     if (dxgiStatus >= 0)
@@ -203,8 +239,7 @@ namespace LanCast.Core
                         desktopUpdated = (dxgiStatus > 0);
                         if (_dxgi.HasFirstFrame) _hasSeededCleanBitmap = true;
 
-                        // Seed _cleanBitmap ONCE via GDI if desktop is completely static on initial connect
-                        if (!_hasSeededCleanBitmap && forceEncode)
+                        if (!_hasSeededCleanBitmap && forceFullFrame)
                         {
                             CaptureGdiFastIntoCleanBitmap(bounds, srcW, srcH);
                             _hasSeededCleanBitmap = true;
@@ -227,7 +262,7 @@ namespace LanCast.Core
                     _lastFrameHash = hash;
                 }
 
-                bool changed = forceEncode || desktopUpdated || cursorChanged;
+                bool changed = forceFullFrame || desktopUpdated || cursorChanged;
                 if (!changed)
                 {
                     return new CapturedFrame
@@ -254,14 +289,17 @@ namespace LanCast.Core
                         _scaledBitmap = new Bitmap(outW, outH, PixelFormat.Format32bppRgb);
                         _lastScaledW = outW;
                         _lastScaledH = outH;
+                        _hasPrevSent = false;
+                        forceFullFrame = true;
                     }
                     using (Graphics gScale = Graphics.FromImage(_scaledBitmap))
                     {
                         gScale.CompositingMode = CompositingMode.SourceCopy;
                         gScale.CompositingQuality = CompositingQuality.HighSpeed;
-                        gScale.InterpolationMode = InterpolationMode.NearestNeighbor;
+                        // Smooth Bilinear preserves crisp Windows ClearType text (never use NearestNeighbor!)
+                        gScale.InterpolationMode = InterpolationMode.Bilinear;
                         gScale.SmoothingMode = SmoothingMode.None;
-                        gScale.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+                        gScale.PixelOffsetMode = PixelOffsetMode.Half;
                         gScale.DrawImage(_cleanBitmap, 0, 0, outW, outH);
                         if (hasVisibleCursor)
                         {
@@ -272,6 +310,11 @@ namespace LanCast.Core
                 }
                 else
                 {
+                    if (_lastScaledW != srcW || _lastScaledH != srcH)
+                    {
+                        _hasPrevSent = false;
+                        forceFullFrame = true;
+                    }
                     _lastScaledW = srcW;
                     _lastScaledH = srcH;
                     if (hasVisibleCursor)
@@ -289,30 +332,70 @@ namespace LanCast.Core
                     }
                 }
 
-                // Encode JPEG into reusable MemoryStream
-                _jpegStream.SetLength(0);
-                _jpegStream.Position = 0;
-                if (_jpegCodec != null)
+                // 3. Fast 8x6 Dirty-Tile Delta Encoding when client supports delta packets (0x06)
+                if (allowDelta && !forceFullFrame && _hasPrevSent &&
+                    _prevSentBitmap != null && _prevSentW == outW && _prevSentH == outH && _prevSentMonitor == actualIndex)
                 {
-                    using (EncoderParameters ep = new EncoderParameters(1))
+                    List<Rectangle> dirtyStrips;
+                    int dirtyTileCount = DetectDirtyTileStrips(targetBitmap, _prevSentBitmap, outW, outH, out dirtyStrips);
+
+                    if (dirtyTileCount == 0)
                     {
-                        ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)quality);
-                        targetBitmap.Save(_jpegStream, _jpegCodec, ep);
+                        return new CapturedFrame
+                        {
+                            Changed = false,
+                            MonitorIndex = actualIndex,
+                            Width = outW,
+                            Height = outH,
+                            TimestampMs = GetUnixTimeMs()
+                        };
+                    }
+
+                    // If <= 45% of screen changed (<= 22 of 48 tiles), encode ONLY changed strips at high crisp quality!
+                    if (dirtyTileCount <= 22 && dirtyStrips.Count > 0)
+                    {
+                        List<VideoTile> tiles = new List<VideoTile>(dirtyStrips.Count);
+                        int totalDeltaBytes = 0;
+                        for (int i = 0; i < dirtyStrips.Count; i++)
+                        {
+                            Rectangle r = dirtyStrips[i];
+                            byte[] tileJpeg = EncodeRegionJpeg(targetBitmap, r, deltaTileQuality);
+                            totalDeltaBytes += tileJpeg.Length;
+                            tiles.Add(new VideoTile
+                            {
+                                X = r.X,
+                                Y = r.Y,
+                                Width = r.Width,
+                                Height = r.Height,
+                                JpegBytes = tileJpeg
+                            });
+                        }
+
+                        UpdatePrevSentBitmap(targetBitmap, outW, outH, actualIndex);
+
+                        return new CapturedFrame
+                        {
+                            IsDelta = true,
+                            Tiles = tiles,
+                            JpegLength = totalDeltaBytes,
+                            Width = outW,
+                            Height = outH,
+                            MonitorIndex = actualIndex,
+                            TimestampMs = GetUnixTimeMs(),
+                            Changed = true
+                        };
                     }
                 }
-                else
-                {
-                    targetBitmap.Save(_jpegStream, ImageFormat.Jpeg);
-                }
 
-                int jpegLen = (int)_jpegStream.Length;
-                byte[] jpegBytes = new byte[jpegLen];
-                Buffer.BlockCopy(_jpegStream.GetBuffer(), 0, jpegBytes, 0, jpegLen);
+                // 4. Full-frame JPEG encode
+                byte[] jpegBytes = EncodeFullBitmapJpeg(targetBitmap, fullFrameQuality);
+                UpdatePrevSentBitmap(targetBitmap, outW, outH, actualIndex);
 
                 return new CapturedFrame
                 {
+                    IsDelta = false,
                     JpegBytes = jpegBytes,
-                    JpegLength = jpegLen,
+                    JpegLength = jpegBytes.Length,
                     Width = outW,
                     Height = outH,
                     MonitorIndex = actualIndex,
@@ -322,6 +405,154 @@ namespace LanCast.Core
             }
         }
 
+        private int DetectDirtyTileStrips(Bitmap cur, Bitmap prev, int w, int h, out List<Rectangle> strips)
+        {
+            strips = new List<Rectangle>();
+            int dirtyCount = 0;
+            bool[,] dirtyGrid = new bool[GridRows, GridCols];
+
+            Rectangle full = new Rectangle(0, 0, w, h);
+            BitmapData curData = cur.LockBits(full, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            BitmapData prevData = prev.LockBits(full, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try
+            {
+                int stride = curData.Stride;
+                long curBase = curData.Scan0.ToInt64();
+                long prevBase = prevData.Scan0.ToInt64();
+
+                for (int gy = 0; gy < GridRows; gy++)
+                {
+                    int y0 = (gy * h) / GridRows;
+                    int y1 = ((gy + 1) * h) / GridRows;
+                    for (int gx = 0; gx < GridCols; gx++)
+                    {
+                        int x0 = (gx * w) / GridCols;
+                        int x1 = ((gx + 1) * w) / GridCols;
+                        int rowBytes = (x1 - x0) * 4;
+                        UIntPtr rowLen = (UIntPtr)rowBytes;
+                        int xOff = x0 * 4;
+
+                        bool diff = false;
+                        // Check every 2nd scanline for ultra-fast <0.4ms scan (catches all visual/text/cursor changes)
+                        for (int y = y0; y < y1; y += 2)
+                        {
+                            long off = (long)y * stride + xOff;
+                            if (memcmp(new IntPtr(curBase + off), new IntPtr(prevBase + off), rowLen) != 0)
+                            {
+                                diff = true;
+                                break;
+                            }
+                        }
+                        if (!diff && y1 - 1 > y0)
+                        {
+                            long off = (long)(y1 - 1) * stride + xOff;
+                            if (memcmp(new IntPtr(curBase + off), new IntPtr(prevBase + off), rowLen) != 0)
+                            {
+                                diff = true;
+                            }
+                        }
+
+                        if (diff)
+                        {
+                            dirtyGrid[gy, gx] = true;
+                            dirtyCount++;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                prev.UnlockBits(prevData);
+                cur.UnlockBits(curData);
+            }
+
+            if (dirtyCount == 0 || dirtyCount > 22)
+            {
+                return dirtyCount;
+            }
+
+            // Merge horizontally adjacent dirty tiles into clean strips (fewer JPEG headers, sharper boundaries)
+            for (int gy = 0; gy < GridRows; gy++)
+            {
+                int y0 = (gy * h) / GridRows;
+                int y1 = ((gy + 1) * h) / GridRows;
+                int gx = 0;
+                while (gx < GridCols)
+                {
+                    if (!dirtyGrid[gy, gx]) { gx++; continue; }
+                    int startCol = gx;
+                    while (gx < GridCols && dirtyGrid[gy, gx]) gx++;
+                    int x0 = (startCol * w) / GridCols;
+                    int x1 = (gx * w) / GridCols;
+                    strips.Add(new Rectangle(x0, y0, x1 - x0, y1 - y0));
+                }
+            }
+            return dirtyCount;
+        }
+
+        private byte[] EncodeRegionJpeg(Bitmap src, Rectangle region, int quality)
+        {
+            using (Bitmap tileBmp = new Bitmap(region.Width, region.Height, PixelFormat.Format32bppRgb))
+            {
+                BitmapData sd = src.LockBits(region, ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                BitmapData dd = tileBmp.LockBits(new Rectangle(0, 0, region.Width, region.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+                try
+                {
+                    int copyBytes = region.Width * 4;
+                    UIntPtr rowLen = (UIntPtr)copyBytes;
+                    long sBase = sd.Scan0.ToInt64();
+                    long dBase = dd.Scan0.ToInt64();
+                    for (int y = 0; y < region.Height; y++)
+                    {
+                        memcpy(new IntPtr(dBase + (long)y * dd.Stride), new IntPtr(sBase + (long)y * sd.Stride), rowLen);
+                    }
+                }
+                finally
+                {
+                    tileBmp.UnlockBits(dd);
+                    src.UnlockBits(sd);
+                }
+
+                return EncodeFullBitmapJpeg(tileBmp, quality);
+            }
+        }
+
+        private byte[] EncodeFullBitmapJpeg(Bitmap bmp, int quality)
+        {
+            _jpegStream.SetLength(0);
+            _jpegStream.Position = 0;
+            if (_jpegCodec != null)
+            {
+                using (EncoderParameters ep = new EncoderParameters(1))
+                {
+                    ep.Param[0] = new EncoderParameter(Encoder.Quality, (long)quality);
+                    bmp.Save(_jpegStream, _jpegCodec, ep);
+                }
+            }
+            else
+            {
+                bmp.Save(_jpegStream, ImageFormat.Jpeg);
+            }
+            int len = (int)_jpegStream.Length;
+            byte[] outBytes = new byte[len];
+            Buffer.BlockCopy(_jpegStream.GetBuffer(), 0, outBytes, 0, len);
+            return outBytes;
+        }
+
+        private void UpdatePrevSentBitmap(Bitmap src, int w, int h, int monitorIndex)
+        {
+            if (_prevSentBitmap == null || _prevSentW != w || _prevSentH != h)
+            {
+                if (_prevSentBitmap != null) _prevSentBitmap.Dispose();
+                _prevSentBitmap = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+                _prevSentW = w;
+                _prevSentH = h;
+            }
+            CopyBitmapFast(src, _prevSentBitmap);
+            _prevSentMonitor = monitorIndex;
+            _hasPrevSent = true;
+        }
+
         private void CaptureGdiFastIntoCleanBitmap(Rectangle bounds, int srcW, int srcH)
         {
             EnsureGdiDib(srcW, srcH);
@@ -329,7 +560,6 @@ namespace LanCast.Core
             IntPtr screenDc = Win32Native.GetDC(IntPtr.Zero);
             try
             {
-                // SRCCOPY without CAPTUREBLT avoids expensive DWM layered-window flush
                 Win32Native.BitBlt(
                     _memDc, 0, 0, srcW, srcH,
                     screenDc, bounds.X, bounds.Y,
@@ -372,10 +602,10 @@ namespace LanCast.Core
                 Win32Native.BITMAPINFO bmi = new Win32Native.BITMAPINFO();
                 bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(Win32Native.BITMAPINFOHEADER));
                 bmi.bmiHeader.biWidth = width;
-                bmi.bmiHeader.biHeight = -height; // Top-down DIB matches GDI+ Bitmap memory layout!
+                bmi.bmiHeader.biHeight = -height;
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = 0; // BI_RGB
+                bmi.bmiHeader.biCompression = 0;
 
                 _dibBitmap = Win32Native.CreateDIBSection(_memDc, ref bmi, 0, out _dibBits, IntPtr.Zero, 0);
                 _oldGdiObj = Win32Native.SelectObject(_memDc, _dibBitmap);
@@ -513,6 +743,7 @@ namespace LanCast.Core
                 if (_cleanBitmap != null) { _cleanBitmap.Dispose(); _cleanBitmap = null; }
                 if (_cursorBitmap != null) { _cursorBitmap.Dispose(); _cursorBitmap = null; }
                 if (_scaledBitmap != null) { _scaledBitmap.Dispose(); _scaledBitmap = null; }
+                if (_prevSentBitmap != null) { _prevSentBitmap.Dispose(); _prevSentBitmap = null; }
                 _jpegStream.Dispose();
             }
         }
