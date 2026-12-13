@@ -3,6 +3,11 @@ bin/
 obj/
 dist/
 SharedFiles/
+android/build_out/
+android/.gradle/
+android/build/
+android/app/build/
+android/*.apk
 
 # Visual Studio / IDE
 .vs/

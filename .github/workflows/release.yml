@@ -7,15 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v1.3.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.3.0'
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -23,69 +23,107 @@ jobs:
 
       - name: Build LanCast.exe
         shell: pwsh
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           powershell -ExecutionPolicy Bypass -File .\build.ps1
           if (-not (Test-Path .\dist\LanCast.exe)) {
             throw "Build failed: dist/LanCast.exe not found"
           }
+          $zipPath = Join-Path (Resolve-Path .\dist) "LanCast-$env:TAG_NAME-windows.zip"
+          Compress-Archive -Path .\dist\LanCast.exe, .\README.md -DestinationPath $zipPath -Force
 
-      - name: Package release assets and generate release notes
-        shell: pwsh
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist/LanCast.exe
+            dist/LanCast-*-windows.zip
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and Sign LanCast Android APK
         env:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          $tag = $env:TAG_NAME
-          $exe = Resolve-Path .\dist\LanCast.exe
-          $zipPath = Join-Path (Resolve-Path .\dist) "LanCast-$tag-windows.zip"
-          Compress-Archive -Path $exe, .\README.md -DestinationPath $zipPath -Force
+          sed -i 's/\r$//' ./android/build-apk.sh
+          chmod +x ./android/build-apk.sh
+          ./android/build-apk.sh
+          cp ./android/LanCast-Android.apk "./android/LanCast-${TAG_NAME}-android.apk"
 
-          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash
-          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
-          $exeKb = [Math]::Round((Get-Item $exe).Length / 1024, 1)
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: android/LanCast-*-android.apk
 
-          $notes = @"
-          ## LanCast $tag — Windows 局域网投屏与远程控制
+  publish-release:
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-          基于 C# / .NET Framework 4.8 的零依赖单文件 Windows 局域网投屏与远程操作软件，无需安装运行库，也无需管理员权限即可监听局域网端口。
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
 
-          ### 核心功能与本次优化亮点
-          - **全新手机端（扫码秒连 + 触控板手势 + PWA 全屏）**：主机界面内置局域网网卡 IP 选择与实时二维码（可选自动带密码免手输）；手机扫码自动进入专属触控界面，支持**触控板模式**（单指移光标、双击按住拖拽、双指轻点右键、双指滚轮、双指捏合 1x–4x 放大）与**直触模式**一键切换、悬浮控制球、原生中文软键盘直输、虚拟功能键条及「添加到主屏幕」PWA 全屏运行
-          - **DXGI 1.2 硬件桌面复制与超低延迟管线**：新增纯 C# COM 互操作 DXGI 硬件抓屏（自动回退至常驻 DIB 极速 GDI）、1ms 多媒体定时器调度、输入事件即时唤醒出帧、单槽最新帧覆盖发送与客户端独立零拷贝解码线程（单帧耗时提速约 3 倍）
-          - **5 字节二进制高频鼠标与键盘协议**：采用 5 字节二进制坐标帧替代 JSON 文本，桌面端无锁异步直发、网页端 ``pointermove`` 4ms (~250Hz) 尾帧精准补发，显著提升鼠标跟手度
-          - **双端极速直连**：移除连接弹窗确认步骤，输入密码（或免密模式）后秒连桌面；仍支持主机端随时切换设备「完全控制 / 仅观看」权限或断开设备
-          - **桌面端 + 浏览器双形态**：内置 HTTP/WebSocket 服务，支持 Windows 桌面客户端与任意设备浏览器零安装观看及操控，支持多显示器切换、画质 / 帧率 / 分辨率实时调节
-          - **系统声音、剪贴板与文件传输**：WASAPI Loopback 捕获系统音频（WinMM ``waveOut`` / Web Audio 播放）、文本剪贴板双向同步、拖拽上传/下载共享目录文件及 UDP ``19528`` 局域网自动发现
-
-          ### 下载与使用
-          1. 直接下载下方单文件 ``LanCast.exe``（约 $exeKb KB）或压缩包 ``LanCast-$tag-windows.zip``
-          2. 双击运行 ``LanCast.exe``，首次启动投屏服务时请在 Windows 防火墙中允许**专用网络（局域网）**访问
-
-          ### 文件校验 (SHA256)
-          - ``LanCast.exe``: ``$exeHash``
-          - ``LanCast-$tag-windows.zip``: ``$zipHash``
-          "@
-
-          [System.IO.File]::WriteAllText("release_notes.md", $notes, (New-Object System.Text.UTF8Encoding($false)))
-          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Create GitHub Release
-        shell: pwsh
+      - name: Generate release notes and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          $tag = $env:RELEASE_TAG
-          $exists = $false
-          try {
-            gh release view $tag 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { $exists = $true }
-          } catch {}
+          TAG="$TAG_NAME"
+          EXE="release-assets/LanCast.exe"
+          ZIP="release-assets/LanCast-${TAG}-windows.zip"
+          APK="release-assets/LanCast-${TAG}-android.apk"
 
-          if ($exists) {
-            gh release upload $tag ".\dist\LanCast.exe" "$env:ZIP_PATH" --clobber
-            gh release edit $tag --title "LanCast $tag" --notes-file "release_notes.md"
-          } else {
-            gh release create $tag ".\dist\LanCast.exe" "$env:ZIP_PATH" `
-              --title "LanCast $tag" `
-              --notes-file "release_notes.md"
-          }
+          EXE_SHA=$(sha256sum "$EXE" | awk '{print toupper($1)}')
+          ZIP_SHA=$(sha256sum "$ZIP" | awk '{print toupper($1)}')
+          APK_SHA=$(sha256sum "$APK" | awk '{print toupper($1)}')
+          EXE_KB=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$EXE")/1024}")
+          APK_KB=$(awk "BEGIN {printf \"%.1f\", $(stat -c%s "$APK")/1024}")
+
+          cat > release_notes.md <<EOF
+          ## LanCast ${TAG} — Windows + Android 局域网投屏与远程控制
+
+          零依赖轻量级局域网投屏与远程操作套件，支持 **Windows 原生桌面端**、**Android 原生 APK 客户端** 以及 **任意设备浏览器/PWA**。
+
+          ### 本次更新与核心特性
+          - **全新原生 Android APK 客户端 (\`LanCast-${TAG}-android.apk\`，仅 ${APK_KB} KB)**：
+            - **原生局域网自动发现 (UDP 19528)**：打开 App 自动扫描同一 Wi-Fi 下的 Windows 电脑，点击即可连接（已集成 \`WifiManager.MulticastLock\`）
+            - **原生 \`SurfaceView\` 并发解码 + \`AudioTrack\` 低延迟音频**：流畅观看电脑画面并同步播放电脑系统声音
+            - **原生 5 字节二进制高频鼠标传输**：支持 **触控板模式**（单指移光标、双击按住拖拽、双指轻点右键、双指滚轮、双指捏合 1x–4x 放大）与 **直触模式** 一键切换
+            - **完整移动操作套件**：横竖屏全屏切换、悬浮控制球、原生中文软键盘直输、可锁定组合键 (\`Ctrl/Alt/Shift/Win\` + 方向键/功能键)、剪贴板双向同步、系统文件/相册选择器直传文件（免存储权限）
+          - **Windows 桌面端 (\`LanCast.exe\`，仅 ${EXE_KB} KB)**：
+            - **DXGI 1.2 硬件桌面复制 + 1ms 帧调度**，极低画面延迟，自动回退极速 DIB GDI 采集
+            - 主机端内置**真实 Wi-Fi 网卡优选**与**扫码秒连二维码**，同时内置响应式网页/PWA 控制端
+            - 移除弹窗确认，密码验证或免密模式下秒连桌面，支持主机端随时切换「完全控制 / 仅观看」或踢出设备
+
+          ### 下载与安装
+          - **Windows 电脑（被控端 & 控制端二合一）**：下载 \`LanCast.exe\` 直接双击运行（无需安装运行库、无需管理员权限）
+          - **Android 手机（专属原生控制端）**：下载 \`LanCast-${TAG}-android.apk\` 安装即可（支持 Android 7.0 及以上，与电脑连入同一 Wi-Fi 自动发现）
+
+          ### 文件校验 (SHA256)
+          - \`LanCast.exe\`: \`${EXE_SHA}\`
+          - \`LanCast-${TAG}-windows.zip\`: \`${ZIP_SHA}\`
+          - \`LanCast-${TAG}-android.apk\`: \`${APK_SHA}\`
+          EOF
+
+          sed -i 's/^          //' release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$EXE" "$ZIP" "$APK" --clobber
+            gh release edit "$TAG" --title "LanCast ${TAG}" --notes-file release_notes.md
+          else
+            gh release create "$TAG" "$EXE" "$ZIP" "$APK" \
+              --title "LanCast ${TAG}" \
+              --notes-file release_notes.md
+          fi
