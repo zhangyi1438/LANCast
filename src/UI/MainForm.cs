@@ -31,7 +31,6 @@ namespace LanCast.UI
         private readonly TextBox _txtPort;
         private readonly TextBox _txtPassword;
         private readonly CheckBox _chkRequirePwd;
-        private readonly CheckBox _chkRequireApproval;
         private readonly CheckBox _chkAllowControl;
         private readonly CheckBox _chkAudio;
         private readonly CheckBox _chkClipboard;
@@ -57,7 +56,6 @@ namespace LanCast.UI
             _server = new LanCastServer(_config);
             _server.LogMessage += OnServerLog;
             _server.ClientsChanged += OnClientsChanged;
-            _server.ApprovalHandler = OnApprovalRequest;
 
             Text = "LanCast - Windows 局域网投屏与远程控制";
             Size = new Size(980, 700);
@@ -201,18 +199,13 @@ namespace LanCast.UI
             btnGenPin.Click += delegate { _txtPassword.Text = HostConfig.GeneratePin(); };
             secCard.Controls.Add(btnGenPin);
 
-            _chkRequireApproval = Theme.CreateCheckBox("新设备连接时本机弹窗确认（推荐）", _config.RequireApproval);
-            _chkRequireApproval.Location = new Point(14, 120);
-            _chkRequireApproval.CheckedChanged += delegate { SyncConfigLive(); };
-            secCard.Controls.Add(_chkRequireApproval);
-
             _chkAllowControl = Theme.CreateCheckBox("允许远程键鼠控制本机（关闭则为纯投屏观看）", _config.AllowRemoteControl);
-            _chkAllowControl.Location = new Point(14, 150);
+            _chkAllowControl.Location = new Point(14, 124);
             _chkAllowControl.CheckedChanged += delegate { SyncConfigLive(); };
             secCard.Controls.Add(_chkAllowControl);
 
             _chkShowCursor = Theme.CreateCheckBox("画面中绘制本机鼠标指针", _config.ShowCursor);
-            _chkShowCursor.Location = new Point(14, 180);
+            _chkShowCursor.Location = new Point(14, 158);
             _chkShowCursor.CheckedChanged += delegate { SyncConfigLive(); };
             secCard.Controls.Add(_chkShowCursor);
 
@@ -244,7 +237,7 @@ namespace LanCast.UI
 
             _cbDefaultFps = Theme.CreateComboBox(68);
             _cbDefaultFps.Items.AddRange(new object[] { "60fps", "30fps", "25fps", "15fps" });
-            _cbDefaultFps.SelectedIndex = 2;
+            _cbDefaultFps.SelectedIndex = 1;
             _cbDefaultFps.Location = new Point(376, 42);
             _cbDefaultFps.SelectedIndexChanged += delegate { SyncConfigLive(); };
             featCard.Controls.Add(_cbDefaultFps);
@@ -508,7 +501,6 @@ namespace LanCast.UI
             }
             _config.Password = _txtPassword.Text;
             _config.RequirePassword = _chkRequirePwd.Checked;
-            _config.RequireApproval = _chkRequireApproval.Checked;
             _config.AllowRemoteControl = _chkAllowControl.Checked;
             _config.EnableAudio = _chkAudio.Checked;
             _config.EnableClipboardSync = _chkClipboard.Checked;
@@ -569,24 +561,8 @@ namespace LanCast.UI
                 screenHeight = h,
                 monitorCount = mons.Count,
                 requirePassword = _config.RequirePassword,
-                requireApproval = _config.RequireApproval,
                 audioEnabled = _config.EnableAudio
             };
-        }
-
-        private ApprovalDecision OnApprovalRequest(ApprovalRequestArgs args)
-        {
-            ApprovalDecision result = ApprovalDecision.Deny;
-            if (IsDisposed) return result;
-            Invoke(new Action(delegate
-            {
-                using (ApprovalDialog dlg = new ApprovalDialog(args))
-                {
-                    dlg.ShowDialog(this);
-                    result = dlg.Decision;
-                }
-            }));
-            return result;
         }
 
         private void OnClientsChanged(List<ClientSessionInfo> clients)
@@ -643,7 +619,7 @@ namespace LanCast.UI
                     item.SubItems.Add(d.ip);
                     item.SubItems.Add(d.port.ToString());
                     item.SubItems.Add(string.Format("{0}x{1} ({2}屏)", d.screenWidth, d.screenHeight, d.monitorCount));
-                    item.SubItems.Add((d.requirePassword ? "密码" : "免密") + " / " + (d.requireApproval ? "弹窗确认" : "直接放行"));
+                    item.SubItems.Add(d.requirePassword ? "需要密码" : "免密直连");
                     item.SubItems.Add(d.audioEnabled ? "支持" : "关闭");
                     item.Tag = d;
                     _lvDevices.Items.Add(item);

@@ -25,6 +25,7 @@
     <Compile Include="src\Models\ProtocolModels.cs" />
     <Compile Include="src\Native\Win32Native.cs" />
     <Compile Include="src\Native\WasapiNative.cs" />
+    <Compile Include="src\Core\DxgiCapture.cs" />
     <Compile Include="src\Core\ScreenCaptureService.cs" />
     <Compile Include="src\Core\InputInjector.cs" />
     <Compile Include="src\Core\AudioLoopbackService.cs" />
@@ -37,7 +38,6 @@
     <Compile Include="src\Network\LanCastClient.cs" />
     <Compile Include="src\Web\WebClientAssets.cs" />
     <Compile Include="src\UI\Theme.cs" />
-    <Compile Include="src\UI\ApprovalDialog.cs" />
     <Compile Include="src\UI\FileTransferDialog.cs" />
     <Compile Include="src\UI\RemoteViewerForm.cs" />
     <Compile Include="src\UI\MainForm.cs" />

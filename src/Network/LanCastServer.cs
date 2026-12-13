@@ -9,17 +9,11 @@ using System.Text;
 using System.Threading;
 using LanCast.Core;
 using LanCast.Models;
+using LanCast.Native;
 using LanCast.Web;
 
 namespace LanCast.Network
 {
-    public class ApprovalRequestArgs
-    {
-        public string RemoteIp { get; set; }
-        public string ClientName { get; set; }
-        public string ClientType { get; set; }
-    }
-
     public class LanCastServer : IDisposable
     {
         private class ClientSession
@@ -43,12 +37,12 @@ namespace LanCast.Network
             public volatile bool Closed;
             public long LastFrameSentMs;
             public DateTime ConnectedAt;
-            public int SendingFlag; // 0 = idle, 1 = busy sending media
+            public byte[] PendingVideoPacket;
+            public int SenderScheduled; // 0 = idle, 1 = pump running
         }
 
         public event Action<string> LogMessage;
         public event Action<List<ClientSessionInfo>> ClientsChanged;
-        public Func<ApprovalRequestArgs, ApprovalDecision> ApprovalHandler;
 
         private readonly HostConfig _config;
         private readonly ScreenCaptureService _capture = new ScreenCaptureService();
@@ -64,8 +58,10 @@ namespace LanCast.Network
         private TcpListener _listener;
         private Thread _acceptThread;
         private Thread _captureThread;
+        private readonly AutoResetEvent _captureWakeEvent = new AutoResetEvent(false);
         private volatile bool _running;
         private volatile bool _disposed;
+        private bool _loggedBackend;
 
         public HostConfig Config
         {
@@ -128,6 +124,7 @@ namespace LanCast.Network
         {
             if (!_running) return;
             _running = false;
+            _captureWakeEvent.Set();
 
             try { if (_listener != null) _listener.Stop(); } catch { }
             _listener = null;
@@ -255,8 +252,8 @@ namespace LanCast.Network
                 {
                     TcpClient tcp = _listener.AcceptTcpClient();
                     tcp.NoDelay = true;
-                    tcp.SendBufferSize = 512 * 1024;
-                    tcp.ReceiveBufferSize = 256 * 1024;
+                    tcp.SendBufferSize = 131072;
+                    tcp.ReceiveBufferSize = 65536;
                     ThreadPool.QueueUserWorkItem(HandleTcpConnection, tcp);
                 }
                 catch (SocketException)
@@ -397,7 +394,6 @@ namespace LanCast.Network
                 {
                     { "machineName", Environment.MachineName },
                     { "requirePassword", _config.RequirePassword },
-                    { "requireApproval", _config.RequireApproval },
                     { "allowRemoteControl", _config.AllowRemoteControl },
                     { "audioEnabled", _config.EnableAudio },
                     { "fileTransferEnabled", _config.EnableFileTransfer },
@@ -589,7 +585,11 @@ namespace LanCast.Network
                         SendWsRaw(session, WsOpcode.Pong, frame.Payload);
                         continue;
                     }
-                    if (frame.Opcode == WsOpcode.Text)
+                    if (frame.Opcode == WsOpcode.Binary)
+                    {
+                        HandleClientBinaryInput(session, frame.Payload);
+                    }
+                    else if (frame.Opcode == WsOpcode.Text)
                     {
                         string text = Encoding.UTF8.GetString(frame.Payload);
                         HandleClientJsonMessage(session, text);
@@ -600,6 +600,41 @@ namespace LanCast.Network
             finally
             {
                 CloseSession(session, "连接已关闭");
+            }
+        }
+
+        private void HandleClientBinaryInput(ClientSession session, byte[] data)
+        {
+            if (!session.Authenticated || !_config.AllowRemoteControl || !session.CanControl)
+            {
+                return;
+            }
+            if (data == null || data.Length < 4) return;
+            byte pktType = data[0];
+
+            if (pktType == WebSocketProtocol.PacketTypeMouseMove && data.Length >= 5)
+            {
+                ushort ux = (ushort)(data[1] | (data[2] << 8));
+                ushort uy = (ushort)(data[3] | (data[4] << 8));
+                _input.HandleMouseMoveFast(ux, uy, session.MonitorIndex);
+                _captureWakeEvent.Set();
+            }
+            else if (pktType == WebSocketProtocol.PacketTypeMouseEvent && data.Length >= 9)
+            {
+                byte action = data[1];
+                byte btn = data[2];
+                ushort ux = (ushort)(data[3] | (data[4] << 8));
+                ushort uy = (ushort)(data[5] | (data[6] << 8));
+                short delta = (short)(data[7] | (data[8] << 8));
+                _input.HandleMouseEventFast(action, btn, ux, uy, delta, session.MonitorIndex);
+                _captureWakeEvent.Set();
+            }
+            else if (pktType == WebSocketProtocol.PacketTypeKeyEvent && data.Length >= 4)
+            {
+                bool isDown = data[1] != 0;
+                int vk = data[2] | (data[3] << 8);
+                _input.HandleKey(vk, isDown);
+                _captureWakeEvent.Set();
             }
         }
 
@@ -669,17 +704,20 @@ namespace LanCast.Network
                 {
                     session.AudioEnabled = JsonHelper.GetBool(msg, "audio", session.AudioEnabled);
                 }
+                _captureWakeEvent.Set();
                 return;
             }
 
             if (type == "refresh_monitors")
             {
+                _input.InvalidateMonitorCache();
                 SendJson(session, new Dictionary<string, object>
                 {
                     { "type", "monitors" },
                     { "monitors", ScreenCaptureService.GetMonitors() }
                 });
                 session.NeedsKeyFrame = true;
+                _captureWakeEvent.Set();
                 return;
             }
 
@@ -720,22 +758,26 @@ namespace LanCast.Network
                 string button = JsonHelper.GetString(msg, "button", "left");
                 int delta = JsonHelper.GetInt(msg, "delta", 0);
                 _input.HandleMouse(action, nx, ny, button, delta, session.MonitorIndex);
+                _captureWakeEvent.Set();
             }
             else if (type == "key")
             {
                 int vk = JsonHelper.GetInt(msg, "vk", 0);
                 bool down = JsonHelper.GetBool(msg, "down", true);
                 _input.HandleKey(vk, down);
+                _captureWakeEvent.Set();
             }
             else if (type == "text")
             {
                 string text = JsonHelper.GetString(msg, "text", "");
                 _input.InjectUnicodeText(text);
+                _captureWakeEvent.Set();
             }
             else if (type == "shortcut")
             {
                 string name = JsonHelper.GetString(msg, "name", "");
                 _input.TriggerShortcut(name);
+                _captureWakeEvent.Set();
             }
         }
 
@@ -760,43 +802,16 @@ namespace LanCast.Network
                 return;
             }
 
-            ApprovalDecision decision = _config.AllowRemoteControl
-                ? ApprovalDecision.FullControl
-                : ApprovalDecision.ViewOnly;
-
-            if (_config.RequireApproval && ApprovalHandler != null)
+            if (session.Closed)
             {
-                SendJson(session, new Dictionary<string, object>
-                {
-                    { "type", "waiting_approval" },
-                    { "message", "正在等待主机用户确认..." }
-                });
-
-                Log(string.Format("新设备请求连接: {0} ({1} / {2})，等待确认...", session.RemoteIp, session.ClientName, session.ClientType));
-                decision = ApprovalHandler(new ApprovalRequestArgs
-                {
-                    RemoteIp = session.RemoteIp,
-                    ClientName = session.ClientName,
-                    ClientType = session.ClientType
-                });
-            }
-
-            if (decision == ApprovalDecision.Deny || session.Closed)
-            {
-                Log(string.Format("已拒绝设备连接: {0} ({1})", session.RemoteIp, session.ClientName));
-                SendJson(session, new Dictionary<string, object>
-                {
-                    { "type", "auth_result" },
-                    { "ok", false },
-                    { "error", "主机拒绝了本次连接请求" }
-                });
                 return;
             }
 
             session.Token = GenerateSecureToken();
-            session.CanControl = (decision == ApprovalDecision.FullControl) && _config.AllowRemoteControl;
+            session.CanControl = _config.AllowRemoteControl;
             session.Authenticated = true;
             session.NeedsKeyFrame = true;
+            _captureWakeEvent.Set();
 
             lock (_sessionsLock)
             {
@@ -838,105 +853,161 @@ namespace LanCast.Network
         {
             Stopwatch sw = Stopwatch.StartNew();
             long lastHeartbeatMs = 0;
+            bool timerBoosted = false;
 
-            while (_running)
+            try
             {
-                List<ClientSession> active = new List<ClientSession>();
-                lock (_sessionsLock)
+                while (_running)
                 {
-                    for (int i = 0; i < _sessions.Count; i++)
+                    List<ClientSession> active = new List<ClientSession>();
+                    lock (_sessionsLock)
                     {
-                        ClientSession s = _sessions[i];
-                        if (s.Authenticated && !s.Closed)
+                        for (int i = 0; i < _sessions.Count; i++)
                         {
-                            active.Add(s);
+                            ClientSession s = _sessions[i];
+                            if (s.Authenticated && !s.Closed)
+                            {
+                                active.Add(s);
+                            }
                         }
                     }
-                }
 
-                if (active.Count == 0)
-                {
-                    Thread.Sleep(120);
-                    continue;
-                }
-
-                long nowMs = sw.ElapsedMilliseconds;
-                bool heartbeatDue = (nowMs - lastHeartbeatMs) >= 1200;
-
-                // Determine clients due for a frame
-                int minIntervalMs = 40;
-                Dictionary<string, CapturedFrame> frameCache = new Dictionary<string, CapturedFrame>();
-
-                for (int i = 0; i < active.Count; i++)
-                {
-                    ClientSession s = active[i];
-                    int interval = Math.Max(16, 1000 / Math.Max(1, s.TargetFps));
-                    if (interval < minIntervalMs) minIntervalMs = interval;
-
-                    bool due = s.NeedsKeyFrame || (nowMs - s.LastFrameSentMs >= interval);
-                    if (!due) continue;
-
-                    // Backpressure: skip if previous frame is still being written to socket
-                    if (Interlocked.CompareExchange(ref s.SendingFlag, 1, 0) != 0)
+                    if (active.Count == 0)
                     {
+                        if (timerBoosted)
+                        {
+                            Win32Native.timeEndPeriod(1);
+                            timerBoosted = false;
+                        }
+                        _captureWakeEvent.WaitOne(120);
                         continue;
                     }
 
-                    try
+                    if (!timerBoosted)
                     {
-                        string cacheKey = s.MonitorIndex + "_" + s.Quality + "_" + s.ScalePercent + "_" + (s.NeedsKeyFrame || heartbeatDue ? "1" : "0");
-                        CapturedFrame frame;
-                        if (!frameCache.TryGetValue(cacheKey, out frame))
-                        {
-                            frame = _capture.CaptureJpeg(
-                                s.MonitorIndex,
-                                s.Quality,
-                                s.ScalePercent,
-                                _config.ShowCursor,
-                                s.NeedsKeyFrame || heartbeatDue);
-                            frameCache[cacheKey] = frame;
-                        }
-
-                        if (frame != null && frame.Changed && frame.JpegBytes != null)
-                        {
-                            byte[] packet = WebSocketProtocol.BuildVideoPacket(
-                                (byte)frame.MonitorIndex,
-                                frame.Width,
-                                frame.Height,
-                                frame.TimestampMs,
-                                frame.JpegBytes);
-
-                            s.NeedsKeyFrame = false;
-                            s.LastFrameSentMs = nowMs;
-                            if (heartbeatDue) lastHeartbeatMs = nowMs;
-
-                            ClientSession targetSession = s;
-                            ThreadPool.QueueUserWorkItem(delegate(object _)
-                            {
-                                try
-                                {
-                                    SendWsRaw(targetSession, WsOpcode.Binary, packet);
-                                }
-                                finally
-                                {
-                                    Interlocked.Exchange(ref targetSession.SendingFlag, 0);
-                                }
-                            });
-                        }
-                        else
-                        {
-                            s.LastFrameSentMs = nowMs;
-                            Interlocked.Exchange(ref s.SendingFlag, 0);
-                        }
+                        Win32Native.timeBeginPeriod(1);
+                        timerBoosted = true;
                     }
-                    catch
+
+                    long nowMs = sw.ElapsedMilliseconds;
+                    bool heartbeatDue = (nowMs - lastHeartbeatMs) >= 1200;
+                    long nextDueWaitMs = 33;
+
+                    Dictionary<string, CapturedFrame> frameCache = new Dictionary<string, CapturedFrame>();
+
+                    for (int i = 0; i < active.Count; i++)
                     {
-                        Interlocked.Exchange(ref s.SendingFlag, 0);
+                        ClientSession s = active[i];
+                        int interval = Math.Max(14, 1000 / Math.Max(1, s.TargetFps));
+                        long elapsed = nowMs - s.LastFrameSentMs;
+
+                        if (!s.NeedsKeyFrame && elapsed < interval)
+                        {
+                            long remain = interval - elapsed;
+                            if (remain < nextDueWaitMs) nextDueWaitMs = remain;
+                            continue;
+                        }
+
+                        // Skip capture work if this client still has an unsent video frame in flight
+                        if (!s.NeedsKeyFrame && Volatile.Read(ref s.PendingVideoPacket) != null)
+                        {
+                            if (4 < nextDueWaitMs) nextDueWaitMs = 4;
+                            continue;
+                        }
+
+                        try
+                        {
+                            bool forceEnc = s.NeedsKeyFrame || heartbeatDue;
+                            string cacheKey = s.MonitorIndex + "_" + s.Quality + "_" + s.ScalePercent + "_" + (forceEnc ? "1" : "0");
+                            CapturedFrame frame;
+                            if (!frameCache.TryGetValue(cacheKey, out frame))
+                            {
+                                frame = _capture.CaptureJpeg(
+                                    s.MonitorIndex,
+                                    s.Quality,
+                                    s.ScalePercent,
+                                    _config.ShowCursor,
+                                    forceEnc);
+                                frameCache[cacheKey] = frame;
+
+                                if (!_loggedBackend && frame != null)
+                                {
+                                    _loggedBackend = true;
+                                    Log("当前屏幕采集引擎: " + _capture.ActiveBackend);
+                                }
+                            }
+
+                            if (frame != null && frame.Changed && frame.JpegBytes != null)
+                            {
+                                byte[] packet = WebSocketProtocol.BuildVideoPacket(
+                                    (byte)frame.MonitorIndex,
+                                    frame.Width,
+                                    frame.Height,
+                                    frame.TimestampMs,
+                                    frame.JpegBytes);
+
+                                s.NeedsKeyFrame = false;
+                                s.LastFrameSentMs = nowMs;
+                                if (heartbeatDue) lastHeartbeatMs = nowMs;
+
+                                EnqueueLatestVideoPacket(s, packet);
+                            }
+                            else
+                            {
+                                s.LastFrameSentMs = nowMs;
+                            }
+                        }
+                        catch { }
+
+                        if (interval < nextDueWaitMs) nextDueWaitMs = interval;
+                    }
+
+                    int waitMs = (int)Math.Max(2, Math.Min(16, nextDueWaitMs));
+                    _captureWakeEvent.WaitOne(waitMs);
+                }
+            }
+            finally
+            {
+                if (timerBoosted)
+                {
+                    Win32Native.timeEndPeriod(1);
+                }
+            }
+        }
+
+        // Single-slot latest-frame conflation pump: always sends freshest frame, never queues stale video frames
+        private void EnqueueLatestVideoPacket(ClientSession session, byte[] packet)
+        {
+            if (session == null || session.Closed) return;
+            Interlocked.Exchange(ref session.PendingVideoPacket, packet);
+            if (Interlocked.CompareExchange(ref session.SenderScheduled, 1, 0) == 0)
+            {
+                ThreadPool.QueueUserWorkItem(PumpSessionVideo, session);
+            }
+        }
+
+        private void PumpSessionVideo(object state)
+        {
+            ClientSession session = (ClientSession)state;
+            try
+            {
+                while (!session.Closed && _running)
+                {
+                    byte[] pkt = Interlocked.Exchange(ref session.PendingVideoPacket, null);
+                    if (pkt == null) break;
+                    SendWsRaw(session, WsOpcode.Binary, pkt);
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref session.SenderScheduled, 0);
+                if (!session.Closed && _running && Volatile.Read(ref session.PendingVideoPacket) != null)
+                {
+                    if (Interlocked.CompareExchange(ref session.SenderScheduled, 1, 0) == 0)
+                    {
+                        ThreadPool.QueueUserWorkItem(PumpSessionVideo, session);
                     }
                 }
-
-                int sleepMs = Math.Max(8, Math.Min(33, minIntervalMs / 2));
-                Thread.Sleep(sleepMs);
             }
         }
 

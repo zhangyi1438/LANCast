@@ -18,7 +18,7 @@ namespace LanCast
             Win32Native.EnableDpiAwareness();
 
             // Optional headless CLI host mode for unattended startup or automated testing:
-            // LanCast.exe --host --port 19527 --password 123456 --no-approval
+            // LanCast.exe --host --port 19527 --password 123456
             if (HasArg(args, "--host"))
             {
                 RunHeadlessHost(args);
@@ -51,10 +51,6 @@ namespace LanCast
                 cfg.Password = pwd;
                 cfg.RequirePassword = !string.IsNullOrEmpty(pwd);
             }
-            if (HasArg(args, "--no-approval"))
-            {
-                cfg.RequireApproval = false;
-            }
             if (HasArg(args, "--view-only"))
             {
                 cfg.AllowRemoteControl = false;
@@ -76,7 +72,6 @@ namespace LanCast
                         screenHeight = mons.Count > 0 ? mons[0].height : 1080,
                         monitorCount = mons.Count,
                         requirePassword = cfg.RequirePassword,
-                        requireApproval = cfg.RequireApproval,
                         audioEnabled = cfg.EnableAudio
                     };
                 });

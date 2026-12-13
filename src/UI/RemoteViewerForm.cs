@@ -12,10 +12,28 @@ using LanCast.Network;
 
 namespace LanCast.UI
 {
+    public class DecodedFrame : IDisposable
+    {
+        public Image Image;
+        public MemoryStream Stream;
+
+        public DecodedFrame(Image img, MemoryStream ms)
+        {
+            Image = img;
+            Stream = ms;
+        }
+
+        public void Dispose()
+        {
+            if (Image != null) { try { Image.Dispose(); } catch { } Image = null; }
+            if (Stream != null) { try { Stream.Dispose(); } catch { } Stream = null; }
+        }
+    }
+
     public class ScreenCanvasControl : Control
     {
         private readonly object _frameLock = new object();
-        private Bitmap _currentFrame;
+        private DecodedFrame _currentFrame;
         private Rectangle _destRect = Rectangle.Empty;
 
         public ScreenCanvasControl()
@@ -28,17 +46,17 @@ namespace LanCast.UI
             TabStop = true;
         }
 
-        public void SetFrame(Bitmap bmp)
+        public void SetFrame(DecodedFrame frame)
         {
-            Bitmap old;
+            DecodedFrame old;
             lock (_frameLock)
             {
                 old = _currentFrame;
-                _currentFrame = bmp;
+                _currentFrame = frame;
             }
             if (old != null)
             {
-                try { old.Dispose(); } catch { }
+                old.Dispose();
             }
             Invalidate();
         }
@@ -62,11 +80,11 @@ namespace LanCast.UI
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(BackColor);
             lock (_frameLock)
             {
-                if (_currentFrame == null)
+                if (_currentFrame == null || _currentFrame.Image == null)
                 {
+                    e.Graphics.Clear(BackColor);
                     using (Brush br = new SolidBrush(Theme.TextMuted))
                     {
                         StringFormat sf = new StringFormat();
@@ -78,7 +96,8 @@ namespace LanCast.UI
                     return;
                 }
 
-                float imgAspect = (float)_currentFrame.Width / Math.Max(1, _currentFrame.Height);
+                Image img = _currentFrame.Image;
+                float imgAspect = (float)img.Width / Math.Max(1, img.Height);
                 float ctlAspect = (float)ClientSize.Width / Math.Max(1, ClientSize.Height);
 
                 int drawW, drawH;
@@ -94,11 +113,21 @@ namespace LanCast.UI
                 }
                 int drawX = (ClientSize.Width - drawW) / 2;
                 int drawY = (ClientSize.Height - drawH) / 2;
-                _destRect = new Rectangle(drawX, drawY, Math.Max(1, drawW), Math.Max(1, drawH));
+                Rectangle newRect = new Rectangle(drawX, drawY, Math.Max(1, drawW), Math.Max(1, drawH));
 
-                e.Graphics.InterpolationMode = InterpolationMode.Bilinear;
+                if (newRect != _destRect || drawX > 0 || drawY > 0)
+                {
+                    e.Graphics.Clear(BackColor);
+                }
+                _destRect = newRect;
+
+                e.Graphics.CompositingMode = CompositingMode.SourceCopy;
                 e.Graphics.CompositingQuality = CompositingQuality.HighSpeed;
-                e.Graphics.DrawImage(_currentFrame, _destRect);
+                e.Graphics.InterpolationMode = (drawW == img.Width && drawH == img.Height)
+                    ? InterpolationMode.NearestNeighbor
+                    : InterpolationMode.Low;
+                e.Graphics.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+                e.Graphics.DrawImage(img, _destRect);
             }
         }
 
@@ -164,8 +193,12 @@ namespace LanCast.UI
         private int _lastRtt = -1;
         private int _lastW;
         private int _lastH;
-        private long _lastMouseMoveTick;
-        private readonly Stopwatch _moveClock = Stopwatch.StartNew();
+
+        // Dedicated non-blocking latest-frame JPEG decoder (keeps ReadLoop 100% non-blocking)
+        private byte[] _pendingJpeg;
+        private readonly AutoResetEvent _decodeWake = new AutoResetEvent(false);
+        private Thread _decodeThread;
+        private volatile bool _decodeRunning = true;
 
         private FileTransferDialog _fileDialog;
 
@@ -222,7 +255,7 @@ namespace LanCast.UI
 
             _cbFps = Theme.CreateComboBox(84);
             _cbFps.Items.AddRange(new object[] { "60 FPS", "30 FPS", "25 FPS", "15 FPS", "10 FPS" });
-            _cbFps.SelectedIndex = 2;
+            _cbFps.SelectedIndex = 1;
             _cbFps.Location = new Point(x, 10);
             _cbFps.SelectedIndexChanged += delegate { PushSettings(); };
             _toolbar.Controls.Add(_cbFps);
@@ -300,7 +333,6 @@ namespace LanCast.UI
             _canvas.BringToFront();
 
             // Client Events
-            _client.WaitingApproval += OnWaitingApproval;
             _client.Authenticated += OnAuthenticated;
             _client.AuthFailed += OnAuthFailed;
             _client.VideoFrameReceived += OnVideoFrame;
@@ -331,9 +363,16 @@ namespace LanCast.UI
             _statsTimer.Tick += OnStatsTick;
             _statsTimer.Start();
 
+            _decodeThread = new Thread(DecodeLoop);
+            _decodeThread.IsBackground = true;
+            _decodeThread.Name = "LanCast-JpegDecode";
+            _decodeThread.Start();
+
             Shown += delegate { BeginConnect(); };
             FormClosing += delegate
             {
+                _decodeRunning = false;
+                _decodeWake.Set();
                 _statsTimer.Stop();
                 _localClipboard.Dispose();
                 _client.Dispose();
@@ -358,16 +397,6 @@ namespace LanCast.UI
                         Close();
                     });
                 }
-            });
-        }
-
-        private void OnWaitingApproval()
-        {
-            SafeUi(delegate
-            {
-                _lblPerm.Text = "等待确认";
-                _lblPerm.ForeColor = Theme.Amber;
-                _lblStats.Text = "密码已通过，正在等待被控端主机弹窗确认...";
             });
         }
 
@@ -411,16 +440,37 @@ namespace LanCast.UI
             _lastW = w;
             _lastH = h;
 
-            try
+            // Latest-frame conflation: overwrite any undecoded older frame and wake decoder
+            Interlocked.Exchange(ref _pendingJpeg, jpegBytes);
+            _decodeWake.Set();
+        }
+
+        private void DecodeLoop()
+        {
+            while (_decodeRunning)
             {
-                using (MemoryStream ms = new MemoryStream(jpegBytes))
-                using (Image img = Image.FromStream(ms))
+                byte[] jpeg = Interlocked.Exchange(ref _pendingJpeg, null);
+                if (jpeg == null)
                 {
-                    Bitmap bmp = new Bitmap(img);
-                    _canvas.SetFrame(bmp);
+                    _decodeWake.WaitOne(100);
+                    continue;
+                }
+
+                MemoryStream ms = null;
+                Image img = null;
+                try
+                {
+                    ms = new MemoryStream(jpeg, false);
+                    // Disable embedded color profile & slow validation for ~2x faster GDI+ JPEG decoding
+                    img = Image.FromStream(ms, false, false);
+                    _canvas.SetFrame(new DecodedFrame(img, ms));
+                }
+                catch
+                {
+                    if (img != null) { try { img.Dispose(); } catch { } }
+                    if (ms != null) { try { ms.Dispose(); } catch { } }
                 }
             }
-            catch { }
         }
 
         private void OnAudioPacket(byte[] pcmBytes, int sampleRate, int channels)
@@ -620,14 +670,11 @@ namespace LanCast.UI
         private void OnCanvasMouseMove(object sender, MouseEventArgs e)
         {
             if (!_canControl || !_client.IsConnected) return;
-            long now = _moveClock.ElapsedMilliseconds;
-            if (now - _lastMouseMoveTick < 15) return;
-            _lastMouseMoveTick = now;
-
             double nx, ny;
             if (_canvas.TryMapPointToNormalized(e.Location, out nx, out ny))
             {
-                _client.SendMouse("move", nx, ny, "left", 0);
+                // Lock-free coalesced binary sender: zero UI blocking, native polling rate, never drops final position
+                _client.SendMouseMoveFast(nx, ny);
             }
         }
 

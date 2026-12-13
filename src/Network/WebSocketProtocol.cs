@@ -21,13 +21,55 @@ namespace LanCast.Network
         public byte[] Payload { get; set; }
     }
 
-    // Zero-dependency RFC 6455 WebSocket framer & binary video/audio packet helpers
+    // Zero-dependency RFC 6455 WebSocket framer & ultra-compact binary video/audio/input packet helpers
     public static class WebSocketProtocol
     {
         private const string WsMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+        // Server -> Client binary packet types
         public const byte PacketTypeVideo = 0x01;
         public const byte PacketTypeAudio = 0x02;
+
+        // Client -> Server ultra-low-latency binary input packet types
+        public const byte PacketTypeMouseMove = 0x03;  // 5 bytes: [0x03, xLo, xHi, yLo, yHi]
+        public const byte PacketTypeMouseEvent = 0x04; // 9 bytes: [0x04, action, btn, xLo, xHi, yLo, yHi, deltaLo, deltaHi]
+        public const byte PacketTypeKeyEvent = 0x05;   // 4 bytes: [0x05, down, vkLo, vkHi]
+
+        public const byte MouseActionDown = 1;
+        public const byte MouseActionUp = 2;
+        public const byte MouseActionWheel = 3;
+        public const byte MouseActionHWheel = 4;
+
+        public const byte MouseButtonLeft = 0;
+        public const byte MouseButtonRight = 1;
+        public const byte MouseButtonMiddle = 2;
+
+        // Fast cached PRNG for RFC 6455 client masking keys (avoids CryptoAPI syscall per mouse move)
+        private static readonly object _maskRngLock = new object();
+        private static readonly Random _maskRng = CreateSeededRandom();
+
+        private static Random CreateSeededRandom()
+        {
+            byte[] seedBytes = new byte[4];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(seedBytes);
+            }
+            return new Random(BitConverter.ToInt32(seedBytes, 0));
+        }
+
+        private static void FillMaskKeyFast(byte[] dst, int offset)
+        {
+            int v;
+            lock (_maskRngLock)
+            {
+                v = _maskRng.Next();
+            }
+            dst[offset] = (byte)(v & 0xFF);
+            dst[offset + 1] = (byte)((v >> 8) & 0xFF);
+            dst[offset + 2] = (byte)((v >> 16) & 0xFF);
+            dst[offset + 3] = (byte)(((v >> 24) & 0xFF) ^ 0xA5);
+        }
 
         public static string ComputeAcceptKey(string secWebSocketKey)
         {
@@ -72,16 +114,96 @@ namespace LanCast.Network
             return buf;
         }
 
+        public static ushort ToNormUInt16(double v)
+        {
+            if (v <= 0.0) return 0;
+            if (v >= 1.0) return 65535;
+            return (ushort)Math.Round(v * 65535.0);
+        }
+
+        public static byte[] BuildMouseMovePacket(double nx, double ny)
+        {
+            ushort ux = ToNormUInt16(nx);
+            ushort uy = ToNormUInt16(ny);
+            return new byte[]
+            {
+                PacketTypeMouseMove,
+                (byte)(ux & 0xFF),
+                (byte)((ux >> 8) & 0xFF),
+                (byte)(uy & 0xFF),
+                (byte)((uy >> 8) & 0xFF)
+            };
+        }
+
+        public static byte[] BuildMouseEventPacket(byte actionCode, byte buttonCode, double nx, double ny, int delta)
+        {
+            ushort ux = ToNormUInt16(nx);
+            ushort uy = ToNormUInt16(ny);
+            short sd = (short)Math.Max(short.MinValue, Math.Min(short.MaxValue, delta));
+            return new byte[]
+            {
+                PacketTypeMouseEvent,
+                actionCode,
+                buttonCode,
+                (byte)(ux & 0xFF),
+                (byte)((ux >> 8) & 0xFF),
+                (byte)(uy & 0xFF),
+                (byte)((uy >> 8) & 0xFF),
+                (byte)(sd & 0xFF),
+                (byte)((sd >> 8) & 0xFF)
+            };
+        }
+
+        public static byte[] BuildKeyEventPacket(int vkCode, bool isDown)
+        {
+            ushort vk = (ushort)(vkCode & 0xFFFF);
+            return new byte[]
+            {
+                PacketTypeKeyEvent,
+                isDown ? (byte)1 : (byte)0,
+                (byte)(vk & 0xFF),
+                (byte)((vk >> 8) & 0xFF)
+            };
+        }
+
         public static void WriteFrame(Stream stream, WsOpcode opcode, byte[] payload, bool maskPayload)
         {
             if (payload == null) payload = new byte[0];
-            int payloadLen = payload.Length;
+            WriteFrame(stream, opcode, payload, 0, payload.Length, maskPayload);
+        }
 
+        public static void WriteFrame(Stream stream, WsOpcode opcode, byte[] payload, int offset, int payloadLen, bool maskPayload)
+        {
             byte b0 = (byte)(0x80 | ((byte)opcode & 0x0F));
             int headerLen = 2;
             if (payloadLen >= 126 && payloadLen <= 65535) headerLen += 2;
             else if (payloadLen > 65535) headerLen += 8;
             if (maskPayload) headerLen += 4;
+
+            // Fast zero-copy path for unmasked large server frames: write tiny header then payload directly
+            if (!maskPayload && payloadLen >= 4096)
+            {
+                byte[] hdr = new byte[headerLen];
+                hdr[0] = b0;
+                if (payloadLen <= 65535)
+                {
+                    hdr[1] = 126;
+                    hdr[2] = (byte)((payloadLen >> 8) & 0xFF);
+                    hdr[3] = (byte)(payloadLen & 0xFF);
+                }
+                else
+                {
+                    hdr[1] = 127;
+                    long len64 = payloadLen;
+                    for (int i = 7; i >= 0; i--)
+                    {
+                        hdr[2 + (7 - i)] = (byte)((len64 >> (i * 8)) & 0xFF);
+                    }
+                }
+                stream.Write(hdr, 0, hdr.Length);
+                stream.Write(payload, offset, payloadLen);
+                return;
+            }
 
             byte[] frame = new byte[headerLen + payloadLen];
             frame[0] = b0;
@@ -112,23 +234,21 @@ namespace LanCast.Network
 
             if (maskPayload)
             {
-                byte[] maskKey = new byte[4];
-                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
-                {
-                    rng.GetBytes(maskKey);
-                }
-                frame[pos++] = maskKey[0];
-                frame[pos++] = maskKey[1];
-                frame[pos++] = maskKey[2];
-                frame[pos++] = maskKey[3];
+                FillMaskKeyFast(frame, pos);
+                byte m0 = frame[pos];
+                byte m1 = frame[pos + 1];
+                byte m2 = frame[pos + 2];
+                byte m3 = frame[pos + 3];
+                pos += 4;
                 for (int i = 0; i < payloadLen; i++)
                 {
-                    frame[pos + i] = (byte)(payload[i] ^ maskKey[i & 3]);
+                    byte mk = (i & 3) == 0 ? m0 : ((i & 3) == 1 ? m1 : ((i & 3) == 2 ? m2 : m3));
+                    frame[pos + i] = (byte)(payload[offset + i] ^ mk);
                 }
             }
-            else
+            else if (payloadLen > 0)
             {
-                Buffer.BlockCopy(payload, 0, frame, pos, payloadLen);
+                Buffer.BlockCopy(payload, offset, frame, pos, payloadLen);
             }
 
             stream.Write(frame, 0, frame.Length);
@@ -184,13 +304,14 @@ namespace LanCast.Network
 
                 if (masked && maskKey != null)
                 {
+                    byte m0 = maskKey[0], m1 = maskKey[1], m2 = maskKey[2], m3 = maskKey[3];
                     for (int i = 0; i < payload.Length; i++)
                     {
-                        payload[i] = (byte)(payload[i] ^ maskKey[i & 3]);
+                        byte mk = (i & 3) == 0 ? m0 : ((i & 3) == 1 ? m1 : ((i & 3) == 2 ? m2 : m3));
+                        payload[i] = (byte)(payload[i] ^ mk);
                     }
                 }
 
-                // Control frames (Close/Ping/Pong) are never fragmented
                 if (opcode == WsOpcode.Close || opcode == WsOpcode.Ping || opcode == WsOpcode.Pong)
                 {
                     return new WsFrame { Opcode = opcode, Payload = payload };

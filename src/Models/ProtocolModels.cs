@@ -114,7 +114,6 @@ namespace LanCast.Models
         public int screenHeight { get; set; }
         public int monitorCount { get; set; }
         public bool requirePassword { get; set; }
-        public bool requireApproval { get; set; }
         public bool audioEnabled { get; set; }
         public string version { get; set; }
         public DateTime LastSeenUtc { get; set; }
@@ -132,7 +131,6 @@ namespace LanCast.Models
         public int Port { get; set; }
         public string Password { get; set; }
         public bool RequirePassword { get; set; }
-        public bool RequireApproval { get; set; }
         public bool AllowRemoteControl { get; set; }
         public bool EnableAudio { get; set; }
         public bool EnableClipboardSync { get; set; }
@@ -149,7 +147,6 @@ namespace LanCast.Models
             Port = 19527;
             Password = GeneratePin();
             RequirePassword = true;
-            RequireApproval = true;
             AllowRemoteControl = true;
             EnableAudio = true;
             EnableClipboardSync = true;
@@ -157,7 +154,7 @@ namespace LanCast.Models
             ShowCursor = true;
             DefaultMonitorIndex = 0;
             DefaultQuality = 72;
-            DefaultFps = 25;
+            DefaultFps = 30;
             DefaultScalePercent = 100;
             SharedFolder = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SharedFiles");
         }
@@ -172,13 +169,6 @@ namespace LanCast.Models
             uint val = BitConverter.ToUInt32(buf, 0) % 900000 + 100000;
             return val.ToString();
         }
-    }
-
-    public enum ApprovalDecision
-    {
-        Deny = 0,
-        ViewOnly = 1,
-        FullControl = 2
     }
 
     public class ClientSessionInfo

@@ -192,7 +192,7 @@ namespace LanCast.Web
     <div class=""host-meta"" id=""hostMeta"">正在获取主机信息...</div>
     <div id=""loginForm"">
       <div class=""field"">
-        <label>我的设备名称（显示在主机确认提示中）</label>
+        <label>我的设备名称</label>
         <input id=""clientNameInput"" type=""text"" placeholder=""例如: 手机浏览器 / 笔记本"" value=""浏览器客户端"">
       </div>
       <div class=""field"" id=""passwordField"">
@@ -201,11 +201,6 @@ namespace LanCast.Web
       </div>
       <button class=""btn btn-full"" id=""connectBtn"">连接并开始投屏</button>
       <div id=""loginError"" class=""error-msg hidden""></div>
-    </div>
-    <div id=""waitingBox"" class=""hidden"" style=""text-align:center; padding: 18px 0;"">
-      <div class=""spinner""></div>
-      <div style=""font-size:15px; font-weight:600; margin-bottom:6px;"">等待主机弹窗确认...</div>
-      <div style=""font-size:12px; color:var(--muted);"">请在被控端电脑上点击「允许控制」或「仅观看」</div>
     </div>
   </div>
 </div>
@@ -231,8 +226,8 @@ namespace LanCast.Web
       </div>
       <div class=""slider-wrap"">
         <span>帧率</span>
-        <input id=""fpsSlider"" type=""range"" min=""5"" max=""60"" value=""25"">
-        <span id=""fpsVal"">25</span>
+        <input id=""fpsSlider"" type=""range"" min=""5"" max=""60"" value=""30"">
+        <span id=""fpsVal"">30</span>
       </div>
     </div>
 
@@ -332,9 +327,17 @@ namespace LanCast.Web
   var rendering = false;
   var pendingBlob = null;
   var lastMoveSent = 0;
+  var pendingMove = null;
+  var moveFlushTimer = null;
+
+  // Reusable zero-GC binary buffers for ultra-low-latency mouse & key input
+  var binMoveBuf = new Uint8Array(5);
+  var binMouseEvtBuf = new Uint8Array(9);
+  var binKeyBuf = new Uint8Array(4);
 
   var canvas = document.getElementById('screenCanvas');
-  var ctx = canvas.getContext('2d');
+  var ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
+  if (ctx) ctx.imageSmoothingQuality = 'low';
 
   // Toast helper
   var toastTimer = null;
@@ -358,8 +361,7 @@ namespace LanCast.Web
       '显示器数量: <b>' + (info.monitors ? info.monitors.length : 1) + '</b> · ' +
       '音频: <b>' + (info.audioEnabled ? '支持' : '关闭') + '</b> · ' +
       '文件传输: <b>' + (info.fileTransferEnabled ? '开启' : '关闭') + '</b><br>' +
-      '安全策略: <b>' + (info.requirePassword ? '需密码' : '免密') + ' / ' +
-      (info.requireApproval ? '需主机弹窗确认' : '自动放行') + '</b>';
+      '安全策略: <b>' + (info.requirePassword ? '需密码认证' : '免密直连') + '</b>';
     document.getElementById('hostMeta').innerHTML = html;
     if (!info.requirePassword) {
       document.getElementById('passwordField').classList.add('hidden');
@@ -415,7 +417,6 @@ namespace LanCast.Web
         document.getElementById('viewerView').classList.add('hidden');
         document.getElementById('loginView').classList.remove('hidden');
         document.getElementById('loginForm').classList.remove('hidden');
-        document.getElementById('waitingBox').classList.add('hidden');
         showError('与远程主机的连接已断开');
       }
     };
@@ -435,13 +436,9 @@ namespace LanCast.Web
     var msg;
     try { msg = JSON.parse(raw); } catch (e) { return; }
 
-    if (msg.type === 'waiting_approval') {
-      document.getElementById('loginForm').classList.add('hidden');
-      document.getElementById('waitingBox').classList.remove('hidden');
-    } else if (msg.type === 'auth_result') {
+    if (msg.type === 'auth_result') {
       if (!msg.ok) {
         document.getElementById('loginForm').classList.remove('hidden');
-        document.getElementById('waitingBox').classList.add('hidden');
         showError(msg.error || '认证失败');
         try { ws.close(); } catch (e) {}
         return;
@@ -679,6 +676,73 @@ namespace LanCast.Web
     if (ws) ws.close();
   };
 
+  // Compact 5-byte binary mouse move / 9-byte mouse event / 4-byte key event (15x smaller than JSON)
+  function sendBinaryMouseMove(nx, ny) {
+    if (!ws || ws.readyState !== 1) return;
+    var ux = Math.max(0, Math.min(65535, Math.round(nx * 65535)));
+    var uy = Math.max(0, Math.min(65535, Math.round(ny * 65535)));
+    binMoveBuf[0] = 3;
+    binMoveBuf[1] = ux & 255;
+    binMoveBuf[2] = (ux >> 8) & 255;
+    binMoveBuf[3] = uy & 255;
+    binMoveBuf[4] = (uy >> 8) & 255;
+    ws.send(binMoveBuf);
+  }
+
+  function sendBinaryMouseEvent(actionCode, btnCode, nx, ny, delta) {
+    if (!ws || ws.readyState !== 1) return;
+    var ux = Math.max(0, Math.min(65535, Math.round(nx * 65535)));
+    var uy = Math.max(0, Math.min(65535, Math.round(ny * 65535)));
+    var sd = Math.max(-32768, Math.min(32767, delta | 0));
+    binMouseEvtBuf[0] = 4;
+    binMouseEvtBuf[1] = actionCode;
+    binMouseEvtBuf[2] = btnCode;
+    binMouseEvtBuf[3] = ux & 255;
+    binMouseEvtBuf[4] = (ux >> 8) & 255;
+    binMouseEvtBuf[5] = uy & 255;
+    binMouseEvtBuf[6] = (uy >> 8) & 255;
+    binMouseEvtBuf[7] = sd & 255;
+    binMouseEvtBuf[8] = (sd >> 8) & 255;
+    ws.send(binMouseEvtBuf);
+  }
+
+  function sendBinaryKey(vk, isDown) {
+    if (!ws || ws.readyState !== 1) return;
+    binKeyBuf[0] = 5;
+    binKeyBuf[1] = isDown ? 1 : 0;
+    binKeyBuf[2] = vk & 255;
+    binKeyBuf[3] = (vk >> 8) & 255;
+    ws.send(binKeyBuf);
+  }
+
+  function queueMouseMove(p) {
+    var now = performance.now();
+    if (now - lastMoveSent >= 4) {
+      lastMoveSent = now;
+      pendingMove = null;
+      if (moveFlushTimer) { clearTimeout(moveFlushTimer); moveFlushTimer = null; }
+      sendBinaryMouseMove(p.x, p.y);
+    } else {
+      pendingMove = p;
+      if (!moveFlushTimer) {
+        moveFlushTimer = setTimeout(function() {
+          moveFlushTimer = null;
+          if (pendingMove) {
+            var pm = pendingMove;
+            pendingMove = null;
+            lastMoveSent = performance.now();
+            sendBinaryMouseMove(pm.x, pm.y);
+          }
+        }, 4);
+      }
+    }
+  }
+
+  function clearPendingMove() {
+    pendingMove = null;
+    if (moveFlushTimer) { clearTimeout(moveFlushTimer); moveFlushTimer = null; }
+  }
+
   // Mouse & Touch mapping
   function getNormPos(clientX, clientY) {
     var rect = canvas.getBoundingClientRect();
@@ -688,61 +752,36 @@ namespace LanCast.Web
     if (ny < 0) ny = 0; if (ny > 1) ny = 1;
     return { x: nx, y: ny };
   }
-  function mapBtn(b) { return b === 2 ? 'right' : (b === 1 ? 'middle' : 'left'); }
+  function mapBtnCode(b) { return b === 2 ? 1 : (b === 1 ? 2 : 0); }
 
   canvas.addEventListener('contextmenu', function(e) { e.preventDefault(); });
-  canvas.addEventListener('mousedown', function(e) {
+  canvas.addEventListener('pointerdown', function(e) {
     initAudio();
     canvas.focus();
     if (!canControl) return;
     e.preventDefault();
+    clearPendingMove();
     var p = getNormPos(e.clientX, e.clientY);
-    sendJson({ type: 'mouse', action: 'down', x: p.x, y: p.y, button: mapBtn(e.button) });
+    sendBinaryMouseEvent(1, mapBtnCode(e.button), p.x, p.y, 0);
   });
-  canvas.addEventListener('mouseup', function(e) {
+  canvas.addEventListener('pointerup', function(e) {
     if (!canControl) return;
     e.preventDefault();
+    clearPendingMove();
     var p = getNormPos(e.clientX, e.clientY);
-    sendJson({ type: 'mouse', action: 'up', x: p.x, y: p.y, button: mapBtn(e.button) });
+    sendBinaryMouseEvent(2, mapBtnCode(e.button), p.x, p.y, 0);
   });
-  canvas.addEventListener('mousemove', function(e) {
+  canvas.addEventListener('pointermove', function(e) {
     if (!canControl) return;
-    var now = performance.now();
-    if (now - lastMoveSent < 16) return;
-    lastMoveSent = now;
-    var p = getNormPos(e.clientX, e.clientY);
-    sendJson({ type: 'mouse', action: 'move', x: p.x, y: p.y });
+    queueMouseMove(getNormPos(e.clientX, e.clientY));
   });
   canvas.addEventListener('wheel', function(e) {
     if (!canControl) return;
     e.preventDefault();
+    clearPendingMove();
     var p = getNormPos(e.clientX, e.clientY);
     var delta = e.deltaY < 0 ? 120 : -120;
-    sendJson({ type: 'mouse', action: 'wheel', x: p.x, y: p.y, delta: delta });
-  }, { passive: false });
-
-  // Touch support for tablets / phones
-  canvas.addEventListener('touchstart', function(e) {
-    initAudio();
-    if (!canControl || e.touches.length !== 1) return;
-    e.preventDefault();
-    var t = e.touches[0];
-    var p = getNormPos(t.clientX, t.clientY);
-    sendJson({ type: 'mouse', action: 'down', x: p.x, y: p.y, button: 'left' });
-  }, { passive: false });
-  canvas.addEventListener('touchmove', function(e) {
-    if (!canControl || e.touches.length !== 1) return;
-    e.preventDefault();
-    var t = e.touches[0];
-    var p = getNormPos(t.clientX, t.clientY);
-    sendJson({ type: 'mouse', action: 'move', x: p.x, y: p.y });
-  }, { passive: false });
-  canvas.addEventListener('touchend', function(e) {
-    if (!canControl) return;
-    e.preventDefault();
-    var t = e.changedTouches[0];
-    var p = getNormPos(t.clientX, t.clientY);
-    sendJson({ type: 'mouse', action: 'up', x: p.x, y: p.y, button: 'left' });
+    sendBinaryMouseEvent(3, 0, p.x, p.y, delta);
   }, { passive: false });
 
   // Keyboard VK Mapping
@@ -772,7 +811,7 @@ namespace LanCast.Web
     var vk = CODE_TO_VK[e.code] || e.keyCode;
     if (vk > 0) {
       e.preventDefault();
-      sendJson({ type: 'key', vk: vk, down: true });
+      sendBinaryKey(vk, true);
     }
   });
   window.addEventListener('keyup', function(e) {
@@ -780,7 +819,7 @@ namespace LanCast.Web
     var vk = CODE_TO_VK[e.code] || e.keyCode;
     if (vk > 0) {
       e.preventDefault();
-      sendJson({ type: 'key', vk: vk, down: false });
+      sendBinaryKey(vk, false);
     }
   });
 

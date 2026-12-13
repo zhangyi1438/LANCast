@@ -153,7 +153,6 @@ namespace LanCast.Core
                 payload["screenHeight"] = info.screenHeight;
                 payload["monitorCount"] = info.monitorCount;
                 payload["requirePassword"] = info.requirePassword;
-                payload["requireApproval"] = info.requireApproval;
                 payload["audioEnabled"] = info.audioEnabled;
                 payload["version"] = "1.0";
 
@@ -251,7 +250,6 @@ namespace LanCast.Core
                             screenHeight = JsonHelper.GetInt(dict, "screenHeight", 0),
                             monitorCount = JsonHelper.GetInt(dict, "monitorCount", 1),
                             requirePassword = JsonHelper.GetBool(dict, "requirePassword", false),
-                            requireApproval = JsonHelper.GetBool(dict, "requireApproval", false),
                             audioEnabled = JsonHelper.GetBool(dict, "audioEnabled", false),
                             version = JsonHelper.GetString(dict, "version", "1.0"),
                             LastSeenUtc = DateTime.UtcNow

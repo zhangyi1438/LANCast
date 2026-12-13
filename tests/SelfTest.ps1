@@ -74,7 +74,7 @@ if ($LASTEXITCODE -ne 0) { throw "编译测试辅助库失败" }
 [void][System.Reflection.Assembly]::LoadFrom($harnessDll)
 
 Write-Host "[1/6] 启动无界面 Host 服务 (端口 $port)..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $exe -ArgumentList "--host --port $port --password $pwd --no-approval" -PassThru
+$proc = Start-Process -FilePath $exe -ArgumentList "--host --port $port --password $pwd" -PassThru
 
 try {
     # Wait for server to listen
@@ -87,6 +87,24 @@ try {
         } catch {}
     }
     if (-not $ready) { throw "Host 服务启动超时" }
+
+    # 0. Benchmark DXGI hardware capture & encoding speed in normal desktop session
+    Write-Host "[0/7] 实测屏幕采集引擎与单帧耗时..." -ForegroundColor Cyan
+    [LanCast.Native.Win32Native]::EnableDpiAwareness()
+    $cap = New-Object LanCast.Core.ScreenCaptureService
+    $swCap = [System.Diagnostics.Stopwatch]::StartNew()
+    $fInit = $cap.CaptureJpeg(0, 72, 100, $true, $true)
+    $swCap.Restart()
+    for ($i = 0; $i -lt 10; $i++) { $f100 = $cap.CaptureJpeg(0, 72, 100, $true, $true) }
+    $avg100 = $swCap.ElapsedMilliseconds / 10.0
+    $swCap.Restart()
+    for ($i = 0; $i -lt 10; $i++) { $f75 = $cap.CaptureJpeg(0, 72, 75, $true, $true) }
+    $avg75 = $swCap.ElapsedMilliseconds / 10.0
+    $swCap.Restart()
+    for ($i = 0; $i -lt 10; $i++) { $f50 = $cap.CaptureJpeg(0, 72, 50, $true, $true) }
+    $avg50 = $swCap.ElapsedMilliseconds / 10.0
+    Write-Host ("    采集引擎: {0} | 1080p(100%): {1:F1}ms ({2:N0}B) | 75%: {3:F1}ms ({4:N0}B) | 50%: {5:F1}ms ({6:N0}B)" -f $cap.ActiveBackend, $avg100, $f100.JpegLength, $avg75, $f75.JpegLength, $avg50, $f50.JpegLength) -ForegroundColor Green
+    $cap.Dispose()
 
     # 1. Verify Web UI HTML & /api/info
     Write-Host "[2/6] 验证内置网页端与 /api/info..." -ForegroundColor Cyan
@@ -146,6 +164,18 @@ try {
     if ($harness.LatencySignal.WaitOne(3500)) {
         Write-Host ("    心跳延迟 RTT 探测正常: {0} ms" -f $harness.LatencyMs) -ForegroundColor Green
     }
+
+    # 3c. Binary 5-byte mouse move burst speed test
+    Write-Host "[4.5/7] 实测 5 字节二进制高频鼠标位置传输速度 (200次连续移动)..." -ForegroundColor Cyan
+    $swMouse = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($m = 0; $m -lt 200; $m++) {
+        $nx = 0.25 + ($m * 0.002)
+        $ny = 0.25 + ($m * 0.001)
+        $client.SendMouseMoveFast($nx, $ny)
+    }
+    $submitMs = $swMouse.Elapsed.TotalMilliseconds
+    Start-Sleep -Milliseconds 120
+    Write-Host ("    200 次高频鼠标坐标提交耗时: {0:F2} ms (零阻塞队列，每帧仅 5 字节二进制)" -f $submitMs) -ForegroundColor Green
 
     # 4. File Transfer end-to-end test (upload -> list -> download -> verify -> delete)
     Write-Host "[5/6] 验证文件上传 / 列表 / 下载 / 校验 / 删除..." -ForegroundColor Cyan

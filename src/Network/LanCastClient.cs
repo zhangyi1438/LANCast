@@ -28,7 +28,6 @@ namespace LanCast.Network
 
     public class LanCastClient : IDisposable
     {
-        public event Action WaitingApproval;
         public event Action<ClientAuthInfo> Authenticated;
         public event Action<string> AuthFailed;
         public event Action<byte[], int, int, int, long> VideoFrameReceived;
@@ -44,7 +43,12 @@ namespace LanCast.Network
         private NetworkStream _stream;
         private Thread _readThread;
         private Thread _pingThread;
+        private Thread _mouseSendThread;
+        private readonly AutoResetEvent _mouseWake = new AutoResetEvent(false);
         private readonly object _sendLock = new object();
+
+        // Lock-free latest mouse position slot: -1 means empty, otherwise (ux << 16) | uy
+        private int _pendingMousePacked = -1;
 
         private string _host;
         private int _port;
@@ -66,8 +70,8 @@ namespace LanCast.Network
 
             _tcp = new TcpClient();
             _tcp.NoDelay = true;
-            _tcp.ReceiveBufferSize = 512 * 1024;
-            _tcp.SendBufferSize = 256 * 1024;
+            _tcp.ReceiveBufferSize = 262144;
+            _tcp.SendBufferSize = 65536;
 
             IAsyncResult ar = _tcp.BeginConnect(host, port, null, null);
             if (!ar.AsyncWaitHandle.WaitOne(5000))
@@ -141,6 +145,12 @@ namespace LanCast.Network
             _pingThread.Name = "LanCast-ClientPing";
             _pingThread.Start();
 
+            _mouseSendThread = new Thread(MouseSendLoop);
+            _mouseSendThread.IsBackground = true;
+            _mouseSendThread.Priority = ThreadPriority.AboveNormal;
+            _mouseSendThread.Name = "LanCast-MouseSend";
+            _mouseSendThread.Start();
+
             // Send authentication payload
             SendJson(new Dictionary<string, object>
             {
@@ -155,6 +165,7 @@ namespace LanCast.Network
         {
             bool wasConnected = _connected;
             _connected = false;
+            _mouseWake.Set();
             try
             {
                 if (_stream != null && wasConnected)
@@ -171,8 +182,45 @@ namespace LanCast.Network
             _stream = null;
         }
 
+        // Non-blocking lock-free coalesced 5-byte binary mouse move sender (UI thread returns instantly)
+        public void SendMouseMoveFast(double nx, double ny)
+        {
+            if (!_connected) return;
+            ushort ux = WebSocketProtocol.ToNormUInt16(nx);
+            ushort uy = WebSocketProtocol.ToNormUInt16(ny);
+            int packed = (ux << 16) | uy;
+            Interlocked.Exchange(ref _pendingMousePacked, packed);
+            _mouseWake.Set();
+        }
+
         public void SendMouse(string action, double nx, double ny, string button, int delta)
         {
+            if (!_connected) return;
+            if (action == "move")
+            {
+                SendMouseMoveFast(nx, ny);
+                return;
+            }
+
+            // Clear any older queued move because this event already carries the exact current coordinates
+            Interlocked.Exchange(ref _pendingMousePacked, -1);
+
+            byte actionCode = 0;
+            if (action == "down") actionCode = WebSocketProtocol.MouseActionDown;
+            else if (action == "up") actionCode = WebSocketProtocol.MouseActionUp;
+            else if (action == "wheel") actionCode = WebSocketProtocol.MouseActionWheel;
+            else if (action == "hwheel") actionCode = WebSocketProtocol.MouseActionHWheel;
+
+            if (actionCode != 0)
+            {
+                byte btnCode = button == "right"
+                    ? WebSocketProtocol.MouseButtonRight
+                    : (button == "middle" ? WebSocketProtocol.MouseButtonMiddle : WebSocketProtocol.MouseButtonLeft);
+                byte[] pkt = WebSocketProtocol.BuildMouseEventPacket(actionCode, btnCode, nx, ny, delta);
+                SendBinary(pkt);
+                return;
+            }
+
             SendJson(new Dictionary<string, object>
             {
                 { "type", "mouse" },
@@ -186,12 +234,50 @@ namespace LanCast.Network
 
         public void SendKey(int vkCode, bool isDown)
         {
-            SendJson(new Dictionary<string, object>
+            if (!_connected) return;
+            SendBinary(WebSocketProtocol.BuildKeyEventPacket(vkCode, isDown));
+        }
+
+        private void MouseSendLoop()
+        {
+            byte[] buf = new byte[5];
+            buf[0] = WebSocketProtocol.PacketTypeMouseMove;
+
+            while (_connected && !_disposed)
             {
-                { "type", "key" },
-                { "vk", vkCode },
-                { "down", isDown }
-            });
+                int packed = Interlocked.Exchange(ref _pendingMousePacked, -1);
+                if (packed < 0)
+                {
+                    _mouseWake.WaitOne(100);
+                    continue;
+                }
+
+                ushort ux = (ushort)((packed >> 16) & 0xFFFF);
+                ushort uy = (ushort)(packed & 0xFFFF);
+                buf[1] = (byte)(ux & 0xFF);
+                buf[2] = (byte)((ux >> 8) & 0xFF);
+                buf[3] = (byte)(uy & 0xFF);
+                buf[4] = (byte)((uy >> 8) & 0xFF);
+
+                SendBinary(buf);
+            }
+        }
+
+        private void SendBinary(byte[] payload)
+        {
+            if (!_connected || _stream == null) return;
+            lock (_sendLock)
+            {
+                if (!_connected || _stream == null) return;
+                try
+                {
+                    WebSocketProtocol.WriteFrame(_stream, WsOpcode.Binary, payload, true);
+                }
+                catch
+                {
+                    HandleDisconnect("发送控制指令失败");
+                }
+            }
         }
 
         public void SendText(string text)
@@ -454,12 +540,7 @@ namespace LanCast.Network
             Dictionary<string, object> msg = JsonHelper.DeserializeDict(json);
             string type = JsonHelper.GetString(msg, "type", "");
 
-            if (type == "waiting_approval")
-            {
-                Action h = WaitingApproval;
-                if (h != null) h();
-            }
-            else if (type == "auth_result")
+            if (type == "auth_result")
             {
                 bool ok = JsonHelper.GetBool(msg, "ok", false);
                 if (!ok)
@@ -588,6 +669,7 @@ namespace LanCast.Network
         {
             if (!_connected) return;
             _connected = false;
+            _mouseWake.Set();
             try { if (_tcp != null) _tcp.Close(); } catch { }
             Action<string> h = Disconnected;
             if (h != null) h(reason);
