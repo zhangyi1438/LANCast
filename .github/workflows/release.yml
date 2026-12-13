@@ -1,0 +1,92 @@
+name: Build and Release LanCast
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build LanCast.exe
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1
+          if (-not (Test-Path .\dist\LanCast.exe)) {
+            throw "Build failed: dist/LanCast.exe not found"
+          }
+
+      - name: Package release assets and generate release notes
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:TAG_NAME
+          $exe = Resolve-Path .\dist\LanCast.exe
+          $zipPath = Join-Path (Resolve-Path .\dist) "LanCast-$tag-windows.zip"
+          Compress-Archive -Path $exe, .\README.md -DestinationPath $zipPath -Force
+
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          $zipHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
+          $exeKb = [Math]::Round((Get-Item $exe).Length / 1024, 1)
+
+          $notes = @"
+          ## LanCast $tag — Windows 局域网投屏与远程控制
+
+          基于 C# / .NET Framework 4.8 的零依赖单文件 Windows 局域网投屏与远程操作软件，无需安装运行库，也无需管理员权限即可监听局域网端口。
+
+          ### 核心功能
+          - **双端控制**：被控端桌面程序内置 HTTP/WebSocket 服务，支持 **Windows 桌面客户端** 与 **任意设备浏览器** 零安装远程观看与操控
+          - **高清低延迟投屏**：支持 Per-Monitor DPI v2 缩放、多显示器切换、实时调节画质 / 帧率 / 分辨率缩放、指针绘制与背压防堆积
+          - **完整远程键鼠**：基于 Win32 ``SendInput`` 虚拟桌面映射，支持鼠标滚轮、全键盘、快捷键组合与中文 Unicode 文本直输
+          - **系统声音同步**：被控端 WASAPI Loopback 捕获，桌面端 WinMM ``waveOut`` / 网页端 Web Audio API 实时播放
+          - **局域网自动发现**：UDP ``19528`` 自动扫描局域网在线主机，双击即可连接
+          - **双重安全认证**：支持 6 位访问密码 + 被控端弹窗确认（允许控制 / 仅观看 / 拒绝），支持随时切换权限或断开设备
+          - **剪贴板 & 文件传输**：文本剪贴板双向同步，网页端与桌面端均支持拖拽上传、下载与管理共享目录文件
+
+          ### 下载与使用
+          1. 直接下载下方单文件 ``LanCast.exe``（约 $exeKb KB）或压缩包 ``LanCast-$tag-windows.zip``
+          2. 双击运行 ``LanCast.exe``，首次启动投屏服务时请在 Windows 防火墙中允许**专用网络（局域网）**访问
+
+          ### 文件校验 (SHA256)
+          - ``LanCast.exe``: ``$exeHash``
+          - ``LanCast-$tag-windows.zip``: ``$zipHash``
+          "@
+
+          [System.IO.File]::WriteAllText("release_notes.md", $notes, (New-Object System.Text.UTF8Encoding($false)))
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $exists = $false
+          try {
+            gh release view $tag 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          if ($exists) {
+            gh release upload $tag ".\dist\LanCast.exe" "$env:ZIP_PATH" --clobber
+            gh release edit $tag --title "LanCast $tag" --notes-file "release_notes.md"
+          } else {
+            gh release create $tag ".\dist\LanCast.exe" "$env:ZIP_PATH" `
+              --title "LanCast $tag" `
+              --notes-file "release_notes.md"
+          }
