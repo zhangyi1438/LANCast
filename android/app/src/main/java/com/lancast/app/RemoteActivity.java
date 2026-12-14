@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -45,6 +46,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class RemoteActivity extends Activity implements LanCastClient.Listener, RemoteCanvasView.InputListener {
     private static final int REQ_UPLOAD_FILE = 1001;
     private static final int REQ_DOWNLOAD_FILE = 1002;
+    private static final long AUTO_HIDE_DELAY_MS = 4000L;
 
     private LanCastClient client;
     private AudioPlayer audioPlayer;
@@ -70,6 +72,8 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
     private boolean canControl;
     private boolean audioOn = true;
     private boolean dockVisible = true;
+    private boolean autoHideMenu = true;
+    private boolean overlayHidden = false;
     private boolean dragHoldLock = false;
     private boolean isLandscape = false;
     private int monitorIndex = 0;
@@ -85,6 +89,13 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
 
     private final Map<Integer, Boolean> latchedMods = new HashMap<>();
     private final List<Button> modButtons = new ArrayList<>();
+
+    private final Runnable autoHideRunnable = new Runnable() {
+        @Override
+        public void run() {
+            hideOverlaysAnimated();
+        }
+    };
 
     private final Runnable statsTicker = new Runnable() {
         @Override
@@ -125,12 +136,14 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
         client.connectAsync(host, port, password);
 
         uiHandler.postDelayed(statsTicker, 1000);
+        scheduleAutoHide();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
         uiHandler.removeCallbacks(statsTicker);
+        uiHandler.removeCallbacks(autoHideRunnable);
         if (client != null) client.disconnect();
         if (audioPlayer != null) audioPlayer.stop();
         if (canvasView != null) canvasView.release();
@@ -140,6 +153,23 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) enterImmersiveMode();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        enterImmersiveMode();
+        if (fabMenu != null) {
+            fabMenu.post(() -> {
+                View p = (View) fabMenu.getParent();
+                if (p != null && p.getWidth() > 0 && p.getHeight() > 0) {
+                    float maxX = Math.max(0, p.getWidth() - fabMenu.getWidth() - dp(8));
+                    float maxY = Math.max(0, p.getHeight() - fabMenu.getHeight() - dp(8));
+                    fabMenu.setX(Math.max(dp(8), Math.min(maxX, fabMenu.getX())));
+                    fabMenu.setY(Math.max(dp(8), Math.min(maxY, fabMenu.getY())));
+                }
+            });
+        }
     }
 
     private void enterImmersiveMode() {
@@ -205,12 +235,13 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
         dockBar.setBackground(roundBg(Color.argb(225, 19, 28, 49), 12, Color.parseColor("#263554")));
 
         btnMode = createDockButton("触控板", true);
-        btnMode.setOnClickListener(v -> toggleTouchMode());
+        btnMode.setOnClickListener(v -> { toggleTouchMode(); scheduleAutoHide(); });
         dockBar.addView(btnMode, dockBtnLp());
 
         btnLeft = createDockButton("左键", false);
         btnLeft.setOnClickListener(v -> {
             if (!canControl) return;
+            scheduleAutoHide();
             if (dragHoldLock) {
                 dragHoldLock = false;
                 btnLeft.setText("左键");
@@ -229,6 +260,8 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
             client.sendMouseEvent(dragHoldLock ? Protocol.MOUSE_DOWN : Protocol.MOUSE_UP, Protocol.BTN_LEFT,
                 canvasView.getCurX(), canvasView.getCurY(), 0);
             toast(dragHoldLock ? "已按住左键（滑动触控板拖拽）" : "已松开左键");
+            if (dragHoldLock) uiHandler.removeCallbacks(autoHideRunnable);
+            else scheduleAutoHide();
             return true;
         });
         dockBar.addView(btnLeft, dockBtnLp());
@@ -236,6 +269,7 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
         Button btnRight = createDockButton("右键", false);
         btnRight.setOnClickListener(v -> {
             if (!canControl) return;
+            scheduleAutoHide();
             client.sendMouseEvent(Protocol.MOUSE_DOWN, Protocol.BTN_RIGHT, canvasView.getCurX(), canvasView.getCurY(), 0);
             client.sendMouseEvent(Protocol.MOUSE_UP, Protocol.BTN_RIGHT, canvasView.getCurX(), canvasView.getCurY(), 0);
         });
@@ -247,13 +281,14 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
 
         btnZoom = createDockButton("1.0x", false);
         btnZoom.setOnClickListener(v -> {
+            scheduleAutoHide();
             if (canvasView.getZoom() > 1.05f) canvasView.resetZoom();
             else { canvasView.setZoom(2.0f); toast("已放大 2.0x（双指可缩放平移）"); }
         });
         dockBar.addView(btnZoom, dockBtnLp());
 
         Button btnRotate = createDockButton("横屏", false);
-        btnRotate.setOnClickListener(v -> toggleOrientation(btnRotate));
+        btnRotate.setOnClickListener(v -> { toggleOrientation(btnRotate); scheduleAutoHide(); });
         dockBar.addView(btnRotate, dockBtnLp());
 
         Button btnMore = createDockButton("更多", false);
@@ -451,6 +486,7 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
         if (keyBar.getVisibility() == View.VISIBLE) {
             hideKeyBar();
         } else {
+            uiHandler.removeCallbacks(autoHideRunnable);
             keyBar.setVisibility(View.VISIBLE);
             dockBar.setVisibility(View.GONE);
             etIme.requestFocus();
@@ -461,10 +497,70 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
 
     private void hideKeyBar() {
         keyBar.setVisibility(View.GONE);
-        if (dockVisible) dockBar.setVisibility(View.VISIBLE);
+        if (dockVisible && !overlayHidden) {
+            dockBar.setVisibility(View.VISIBLE);
+            dockBar.setAlpha(1f);
+            dockBar.setTranslationY(0f);
+        }
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) imm.hideSoftInputFromWindow(etIme.getWindowToken(), 0);
         enterImmersiveMode();
+        scheduleAutoHide();
+    }
+
+    private void scheduleAutoHide() {
+        uiHandler.removeCallbacks(autoHideRunnable);
+        if (!autoHideMenu || dragHoldLock) return;
+        if (keyBar != null && keyBar.getVisibility() == View.VISIBLE) return;
+        uiHandler.postDelayed(autoHideRunnable, AUTO_HIDE_DELAY_MS);
+    }
+
+    private void showOverlaysAnimated() {
+        overlayHidden = false;
+        if (tvHud != null) {
+            tvHud.animate().cancel();
+            tvHud.setVisibility(View.VISIBLE);
+            tvHud.animate().alpha(1f).setDuration(180).start();
+        }
+        if (dockBar != null && dockVisible && (keyBar == null || keyBar.getVisibility() != View.VISIBLE)) {
+            dockBar.animate().cancel();
+            dockBar.setVisibility(View.VISIBLE);
+            dockBar.animate().alpha(1f).translationY(0f).setDuration(200).start();
+        }
+        if (fabMenu != null) {
+            fabMenu.animate().cancel();
+            fabMenu.animate().alpha(0.95f).scaleX(1f).scaleY(1f).translationX(0f).setDuration(180).start();
+        }
+        scheduleAutoHide();
+    }
+
+    private void hideOverlaysAnimated() {
+        if (!autoHideMenu || dragHoldLock) return;
+        if (keyBar != null && keyBar.getVisibility() == View.VISIBLE) return;
+        overlayHidden = true;
+
+        if (tvHud != null) {
+            tvHud.animate().cancel();
+            tvHud.animate().alpha(0f).setDuration(240).withEndAction(() -> {
+                if (overlayHidden) tvHud.setVisibility(View.GONE);
+            }).start();
+        }
+        if (dockBar != null && dockBar.getVisibility() == View.VISIBLE) {
+            float slideDist = Math.max(dp(64), dockBar.getHeight() + dp(16));
+            dockBar.animate().cancel();
+            dockBar.animate().alpha(0f).translationY(slideDist).setDuration(240).withEndAction(() -> {
+                if (overlayHidden) dockBar.setVisibility(View.GONE);
+            }).start();
+        }
+        if (fabMenu != null) {
+            View parent = (View) fabMenu.getParent();
+            float tuckX = dp(18);
+            if (parent != null && parent.getWidth() > 0 && (fabMenu.getX() + fabMenu.getWidth() / 2f) < parent.getWidth() / 2f) {
+                tuckX = -dp(18);
+            }
+            fabMenu.animate().cancel();
+            fabMenu.animate().alpha(0.28f).scaleX(0.84f).scaleY(0.84f).translationX(tuckX).setDuration(260).start();
+        }
     }
 
     private void toggleTouchMode() {
@@ -490,6 +586,12 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
             public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getAction()) {
                     case MotionEvent.ACTION_DOWN:
+                        uiHandler.removeCallbacks(autoHideRunnable);
+                        v.animate().cancel();
+                        v.setAlpha(0.95f);
+                        v.setScaleX(1f);
+                        v.setScaleY(1f);
+                        v.setTranslationX(0f);
                         downRawX = e.getRawX(); downRawY = e.getRawY();
                         startX = v.getX(); startY = v.getY(); moved = 0;
                         return true;
@@ -497,11 +599,27 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
                         float dx = e.getRawX() - downRawX;
                         float dy = e.getRawY() - downRawY;
                         moved += Math.abs(dx) + Math.abs(dy);
-                        v.setX(Math.max(0, Math.min(((View) v.getParent()).getWidth() - v.getWidth(), startX + dx)));
-                        v.setY(Math.max(0, Math.min(((View) v.getParent()).getHeight() - v.getHeight(), startY + dy)));
+                        View parent = (View) v.getParent();
+                        v.setX(Math.max(0, Math.min(parent.getWidth() - v.getWidth(), startX + dx)));
+                        v.setY(Math.max(0, Math.min(parent.getHeight() - v.getHeight(), startY + dy)));
                         return true;
                     case MotionEvent.ACTION_UP:
-                        if (moved < 24) showControlMenu();
+                        // Snap to nearest horizontal edge cleanly
+                        View p = (View) v.getParent();
+                        if (p != null && p.getWidth() > 0 && moved >= 24) {
+                            float targetX = (v.getX() + v.getWidth() / 2f) < (p.getWidth() / 2f)
+                                ? dp(8) : (p.getWidth() - v.getWidth() - dp(8));
+                            v.animate().x(targetX).setDuration(160).start();
+                        }
+                        if (moved < 24) {
+                            if (overlayHidden) {
+                                showOverlaysAnimated();
+                            } else {
+                                showControlMenu();
+                            }
+                        } else {
+                            scheduleAutoHide();
+                        }
                         return true;
                 }
                 return false;
@@ -510,6 +628,7 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
     }
 
     private void showControlMenu() {
+        uiHandler.removeCallbacks(autoHideRunnable);
         String[] items = new String[] {
             "切换触控模式（当前: " + (canvasView.isTrackpadMode() ? "触控板" : "直触") + "）",
             "系统音频（当前: " + (audioOn ? "开启" : "静音") + "）",
@@ -518,6 +637,7 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
             "剪贴板双向同步 & 文本直输...",
             "局域网文件上传 / 下载...",
             "快捷组合键（Win / 任务管理器 / 锁屏等）...",
+            "菜单自动隐藏（当前: " + (autoHideMenu ? "开启 (4秒)" : "关闭") + "）",
             (dockVisible ? "隐藏底部快捷栏（纯全屏）" : "显示底部快捷栏"),
             "重置画面缩放 (1.0x)",
             "断开连接并返回"
@@ -540,13 +660,28 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
                     case 5: showFileTransferDialog(); break;
                     case 6: showShortcutsDialog(); break;
                     case 7:
+                        autoHideMenu = !autoHideMenu;
+                        if (autoHideMenu) {
+                            toast("已开启菜单自动隐藏（4秒无操作自动收起）");
+                            scheduleAutoHide();
+                        } else {
+                            toast("已关闭自动隐藏（菜单常驻显示）");
+                            showOverlaysAnimated();
+                        }
+                        break;
+                    case 8:
                         dockVisible = !dockVisible;
                         dockBar.setVisibility(dockVisible ? View.VISIBLE : View.GONE);
+                        if (dockVisible) {
+                            dockBar.setAlpha(1f);
+                            dockBar.setTranslationY(0f);
+                        }
                         break;
-                    case 8: canvasView.resetZoom(); break;
-                    case 9: finish(); break;
+                    case 9: canvasView.resetZoom(); break;
+                    case 10: finish(); break;
                 }
             })
+            .setOnDismissListener(d -> scheduleAutoHide())
             .show();
     }
 
@@ -911,6 +1046,7 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
             audioPlayer.setMuted(!audioOn);
             pushSettings();
             toast("已连接到 " + machineName + "（100% 原画质）");
+            scheduleAutoHide();
         });
     }
 
@@ -994,6 +1130,10 @@ public class RemoteActivity extends Activity implements LanCastClient.Listener, 
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (keyBar.getVisibility() == View.VISIBLE) {
                 hideKeyBar();
+                return true;
+            }
+            if (overlayHidden) {
+                showOverlaysAnimated();
                 return true;
             }
             showControlMenu();
